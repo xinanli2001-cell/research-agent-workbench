@@ -1,0 +1,83 @@
+{
+  "status": "passed",
+  "generated_at": "2026-09-17T09:03:40.542164+00:00",
+  "project_id": "prj_dc26e2c0bfb44641ab651cd9dff1cc27",
+  "restored_project_id": "prj_ca0ba5a7bca54e6ca90b693debc9d21d",
+  "stages": [
+    "S1",
+    "S2",
+    "S3",
+    "S4",
+    "S5",
+    "S6",
+    "S7"
+  ],
+  "real": {
+    "docker": {
+      "available": true,
+      "image": "research-agent-python-stats:2026-09-14",
+      "image_id": "sha256:04ff6dc38912a5eeccca50173f47f059dd4aec0b87a221fb8a70a3e0e1d3e790",
+      "recipe": "csv-descriptive-stats-v1",
+      "summary": {
+        "columns": [
+          "sample_id",
+          "x",
+          "y"
+        ],
+        "limitations": [
+          "non-numeric, NaN, and infinite values are excluded from numeric summaries"
+        ],
+        "numeric": {
+          "sample_id": {
+            "count": 6,
+            "invalid_excluded": 0,
+            "max": 6.0,
+            "mean": 3.5,
+            "min": 1.0,
+            "missing": 0,
+            "std_population": 1.707825127659933
+          },
+          "x": {
+            "count": 6,
+            "invalid_excluded": 0,
+            "max": 6.0,
+            "mean": 3.5,
+            "min": 1.0,
+            "missing": 0,
+            "std_population": 1.707825127659933
+          },
+          "y": {
+            "count": 6,
+            "invalid_excluded": 0,
+            "max": 12.0,
+            "mean": 7.0,
+            "min": 2.0,
+            "missing": 0,
+            "std_population": 3.415650255319866
+          }
+        },
+        "recipe": "csv-descriptive-stats-v1",
+        "rows": 6
+      }
+    },
+    "skills": "local complete snapshots and manifest verification",
+    "documents": "DOCX export and parse round trip",
+    "archive": "backup, credential exclusion, restore without dispatch"
+  },
+  "simulated": {
+    "llm": "process-local responses_request patch; no provider request or billing",
+    "literature": "process-local fixed search result; no provider request",
+    "mock_call_count": 8
+  },
+  "checks": {
+    "s5_input_contains_means": true,
+    "s6_input_contains_means": true,
+    "s7_same_frozen_input": true,
+    "s7_reports_isolated": true,
+    "s3_confirmed": true,
+    "docx_parseable": true,
+    "backup_restored": true,
+    "credentials_excluded": true,
+    "restore_did_not_dispatch": true
+  }
+}

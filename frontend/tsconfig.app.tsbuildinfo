@@ -1,0 +1,1 @@
+{"root":["./src/agenthome.tsx","./src/agentworkspace.tsx","./src/app.tsx","./src/manuscriptview.tsx","./src/researchinsights.tsx","./src/reviewledger.tsx","./src/reviewersettings.tsx","./src/settingsview.tsx","./src/timelog.tsx","./src/api.ts","./src/main.tsx","./src/types.ts","./src/vendor/eigent/sidebarshell.tsx"],"version":"5.9.3"}

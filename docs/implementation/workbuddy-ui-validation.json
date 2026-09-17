@@ -1,0 +1,34 @@
+{
+  "project_id": "prj_6ed09b4a5e22412ca235c6f871675abd",
+  "goal": "隔离界面验收：检查任务创建、要求保存与产物查看。\n\n补充要求：仅做界面验收，不调用付费模型。",
+  "plan_version": 2,
+  "artifact_id": "art_bcbe45b5c18644e387116386ce0ccd5e",
+  "sources": [
+    {
+      "id": "src_8d438df0a30f4f48af8f80941873f422",
+      "title": "UI 验收来源 1"
+    },
+    {
+      "id": "src_feccc0cc5ac94bcda1fb984e62a53826",
+      "title": "UI 验收来源 2"
+    }
+  ],
+  "run_count": 0,
+  "paid_calls": false,
+  "evidence_source_match": true,
+  "draft_survived_background_version": true,
+  "history_draft_restored": true,
+  "saved_version": 3,
+  "saved_parent_matches_v1": true,
+  "model_runs": 0,
+  "desktop_viewport": [
+    1280,
+    900
+  ],
+  "narrow_viewport": [
+    390,
+    844
+  ],
+  "no_horizontal_overflow": true,
+  "browser_console_errors": []
+}

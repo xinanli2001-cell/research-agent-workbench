@@ -1,0 +1,46 @@
+{
+  "checked_on": "2026-09-14",
+  "scope": "Selected local migration assets; hashes establish file identity only",
+  "files": [
+    {
+      "path": "/Users/lixinan/.codex/skills/academic-research-suite/SKILL.md",
+      "bytes": 30499,
+      "sha256": "9c2cb6e3b5aad7fb747f79163b144cfbddffa85d67e2bdcc5a5fa5470252ad00"
+    },
+    {
+      "path": "/Users/lixinan/.codex/skills/academic-research-suite/codex/scripts/ars_codex_full_runtime.py",
+      "bytes": 24856,
+      "sha256": "1f6dbcb40a26e48dc349e0ba10e6140b672c3de8800fe564231eeb49026a1b9b"
+    },
+    {
+      "path": "/Users/lixinan/.codex/skills/academic-research-suite/ars/experiment-agent/references/study_state_protocol.md",
+      "bytes": 21052,
+      "sha256": "1a38e2fb2480d099c36d7817a52548b4dcf74d3dad7c4deec4b4294d56caa2d4"
+    },
+    {
+      "path": "/Users/lixinan/.codex/skills/nature-ref-verifier/SKILL.md",
+      "bytes": 9756,
+      "sha256": "6a975074d7a1c62c00dd9e8c7367cd2af0ef9d573d6d6ce5ea12f70d9320a516"
+    },
+    {
+      "path": "/Users/lixinan/.codex/skills/nature-statistics/SKILL.md",
+      "bytes": 8728,
+      "sha256": "d2373a2eaff22c741d50e8b7f4886ec103d9393cae6087d07c97ee30f3e01ef8"
+    },
+    {
+      "path": "/Users/lixinan/.codex/skills/nature-reviewer/SKILL.md",
+      "bytes": 11745,
+      "sha256": "88aab215096a1883b56a36e087fa8c2f64b39087461f1e69dbfcf5700ae80c19"
+    },
+    {
+      "path": "/Users/lixinan/.codex/.nature-skills-src/LICENSE",
+      "bytes": 11357,
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "path": "/Users/lixinan/.codex/skills/academic-research-suite/ars/LICENSE",
+      "bytes": 19584,
+      "sha256": "b3848009d12a173f549ef98d9ee486e64459e8eb5d9f895bff53782b4aa86d7c"
+    }
+  ]
+}

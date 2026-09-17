@@ -1,0 +1,105 @@
+{
+  "date": "2026-09-14",
+  "status": "PRD reviewed; application not implemented",
+  "review_rounds": 3,
+  "review_issue_ids": 33,
+  "open_P0_P1_in_review_scope": 0,
+  "visual_QA_pages": 22,
+  "files": [
+    {
+      "path": "科研Agent平台_PRD.md",
+      "bytes": 60475,
+      "sha256": "5e634e136f07b799ca65ef54e81578e8577f1bbc888f7ca6ac636510acae5ed6"
+    },
+    {
+      "path": "科研Agent平台_PRD.docx",
+      "bytes": 76840,
+      "sha256": "7fdc70e2eb49771ebc067e96b4b4aed0dbb253188db1e0cc9e9108f8d00c896b"
+    },
+    {
+      "path": "对抗审查报告.md",
+      "bytes": 12903,
+      "sha256": "be0565418435846955dd1aa16cdddebd2fe0ae33995636a3da5eb1c74e578e8e"
+    },
+    {
+      "path": "assets/build_docx.py",
+      "bytes": 18646,
+      "sha256": "ad9a1fdfeec803f72619b216411b103ffd8dc514696560b9332459c572dacff4"
+    },
+    {
+      "path": "reviews/PRD_v0.1_frozen.md",
+      "bytes": 33728,
+      "sha256": "dcd8bcb0ea2c80f1466dba07c3756b4d30c2a1c9af252c03d2458c6b714a7fcd"
+    },
+    {
+      "path": "reviews/PRD_v1.0_candidate.md",
+      "bytes": 57900,
+      "sha256": "35dac5ccf1f9e3097a229084bf108b9ac9123adcea4a6be4bf9bcc7db3e39d91"
+    },
+    {
+      "path": "reviews/PRD_v1.0_final_review.md",
+      "bytes": 60475,
+      "sha256": "5e634e136f07b799ca65ef54e81578e8577f1bbc888f7ca6ac636510acae5ed6"
+    },
+    {
+      "path": "reviews/R1_architecture.md",
+      "bytes": 20847,
+      "sha256": "9feda814194d973702cce268fd882abf17fb6981c75282c130382df8bdadea04"
+    },
+    {
+      "path": "reviews/R1_product.md",
+      "bytes": 15788,
+      "sha256": "9cf5a5f56ef52abf928814ea4552f874db697716db113fdaeaa7ffb4f3567fb9"
+    },
+    {
+      "path": "reviews/R1_science.md",
+      "bytes": 16363,
+      "sha256": "ce31f64d7f4480e5158e86a2bc86a2dd26e61a69f2730914201af815e2f537b9"
+    },
+    {
+      "path": "reviews/R2_architecture.md",
+      "bytes": 16031,
+      "sha256": "2c4b81cb56352c55ce42415900afac0b1863762924bc82a5fe850a8f4821d78b"
+    },
+    {
+      "path": "reviews/R2_product.md",
+      "bytes": 11281,
+      "sha256": "517d705f24d8b433f8480a2212870152b9a271a805c54837655645caab866ef4"
+    },
+    {
+      "path": "reviews/R2_science.md",
+      "bytes": 11445,
+      "sha256": "517d7395ede1ea297b8376f356c9e288b1ba5b30fd81f4d39d751351bb4fec0c"
+    },
+    {
+      "path": "reviews/R3_architecture.md",
+      "bytes": 10223,
+      "sha256": "7e5f91160cc118ae0c244f0b6cbb9beefc806360e96012dcfc5c006ff77b2895"
+    },
+    {
+      "path": "reviews/R3_science.md",
+      "bytes": 5423,
+      "sha256": "d2a09d95727c6d21465e6710c43a94fa33524042e6fb81dff051036fb248460e"
+    },
+    {
+      "path": "qa/content_check.json",
+      "bytes": 578,
+      "sha256": "d790b2e2f2ea30e76c7dfef35cc2ff486b63fb5f72b29dd33f4aa2be2c2f6ef5"
+    },
+    {
+      "path": "qa/source_snapshot.json",
+      "bytes": 1756,
+      "sha256": "678cd4f735e7076f30ac309824764ee86aa70a155544a3cdd2e14da0b61d41e0"
+    },
+    {
+      "path": "qa/visual_pages_1_7.md",
+      "bytes": 923,
+      "sha256": "8e04bb966a5fcc102f9cc5e6e3390b8cc38ddc762b21ade470e0a49a597541e7"
+    },
+    {
+      "path": "qa/visual_pages_8_22.md",
+      "bytes": 2927,
+      "sha256": "5ac1bcc8da6a1851edfbe61289689f7c1f67916213c7a9e1f1353d143e431e7e"
+    }
+  ]
+}

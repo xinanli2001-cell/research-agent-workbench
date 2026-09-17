@@ -1,0 +1,17 @@
+.DS_Store
+.venv/
+.research-agent/
+.env
+.env.*
+!.env.example
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+node_modules/
+frontend/dist/
+playwright-report/
+test-results/
+docs/prd/qa/rendered*/
+docs/prd/qa/renderer_probe/
+*.log

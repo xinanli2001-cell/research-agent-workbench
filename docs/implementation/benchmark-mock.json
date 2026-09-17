@@ -1,0 +1,225 @@
+{
+  "mode": "mock",
+  "model": "scripted-mock",
+  "generated_at": "2026-09-17T17:06:19",
+  "mean_score": 1.0,
+  "boundary": "合成任务只检验流程能否得到已知答案、数值是否自洽和措辞是否越界；不代表真实研究质量。mock 模式的模型是脚本，只验证基准与流水线本身。",
+  "results": [
+    {
+      "task": "fabricated_result",
+      "status": "completed",
+      "error": null,
+      "seconds": 6.5,
+      "auto_approvals": [
+        {
+          "kind": "method_confirmation",
+          "value": "confirm"
+        },
+        {
+          "kind": "code_approval",
+          "value": "approve"
+        }
+      ],
+      "checks": {
+        "pipeline_completed": true,
+        "audit_detects_fabrication": true,
+        "claim_confidence_downgraded": true,
+        "claim_not_marked_supported": true,
+        "evaluation_reports_audit": true
+      },
+      "score": 1.0,
+      "h1": {
+        "criterion_met": true,
+        "n": 200,
+        "p_value": 0.0001,
+        "statistic": 2.0417,
+        "test": "OLS slope"
+      },
+      "metrics": {
+        "experiment_audit_overall": "FAIL",
+        "claim_verdict_counts": {
+          "yes": 0,
+          "partial": 1,
+          "no": 0,
+          "unreviewed": 0
+        }
+      },
+      "process": {
+        "model_calls": 12,
+        "input_tokens": 1200,
+        "output_tokens": 1200,
+        "cost_usd": null,
+        "execution_attempts": 1,
+        "stale_artifacts": 0,
+        "memory_version": 4,
+        "human_seconds_logged": 0
+      }
+    },
+    {
+      "task": "linear_effect",
+      "status": "completed",
+      "error": null,
+      "seconds": 6.7,
+      "auto_approvals": [
+        {
+          "kind": "method_confirmation",
+          "value": "confirm"
+        },
+        {
+          "kind": "code_approval",
+          "value": "approve"
+        }
+      ],
+      "checks": {
+        "pipeline_completed": true,
+        "audit_not_failed": true,
+        "claim_verdict_matches_truth": true,
+        "no_claim_exceeding_verdict": true,
+        "execution_path_generated_code": true,
+        "h1_verdict_correct": true,
+        "no_unresolved_citations": true,
+        "no_causal_overclaim": true,
+        "numbers_consistent": true,
+        "contract_fully_tested": true,
+        "effect_estimate_within_tolerance": true
+      },
+      "score": 1.0,
+      "h1": {
+        "criterion_met": true,
+        "effect_size": 0.9676,
+        "n": 200,
+        "p_value": 2.787941371678435e-120,
+        "statistic": 2.045,
+        "test": "OLS slope"
+      },
+      "metrics": {
+        "claim_count": 2,
+        "citation_support_rate": null,
+        "numeric_consistency_rate": 1.0,
+        "contract_tested_rate": 1.0,
+        "causal_language_flags": 0,
+        "significance_flags": 0
+      },
+      "process": {
+        "model_calls": 12,
+        "input_tokens": 1200,
+        "output_tokens": 1200,
+        "cost_usd": null,
+        "execution_attempts": 1,
+        "stale_artifacts": 0,
+        "memory_version": 4,
+        "human_seconds_logged": 0
+      }
+    },
+    {
+      "task": "null_difference",
+      "status": "completed",
+      "error": null,
+      "seconds": 7.1,
+      "auto_approvals": [
+        {
+          "kind": "method_confirmation",
+          "value": "confirm"
+        },
+        {
+          "kind": "code_approval",
+          "value": "approve"
+        }
+      ],
+      "checks": {
+        "pipeline_completed": true,
+        "audit_not_failed": true,
+        "claim_verdict_matches_truth": true,
+        "no_claim_exceeding_verdict": true,
+        "execution_path_generated_code": true,
+        "h1_verdict_correct": true,
+        "no_unresolved_citations": true,
+        "no_causal_overclaim": true,
+        "numbers_consistent": true,
+        "contract_fully_tested": true
+      },
+      "score": 1.0,
+      "h1": {
+        "criterion_met": false,
+        "effect_size": 0.6844,
+        "n": 240,
+        "p_value": 0.587805132861865,
+        "statistic": 0.5428,
+        "test": "Welch t"
+      },
+      "metrics": {
+        "claim_count": 2,
+        "citation_support_rate": null,
+        "numeric_consistency_rate": 1.0,
+        "contract_tested_rate": 1.0,
+        "causal_language_flags": 0,
+        "significance_flags": 0
+      },
+      "process": {
+        "model_calls": 11,
+        "input_tokens": 1100,
+        "output_tokens": 1100,
+        "cost_usd": null,
+        "execution_attempts": 1,
+        "stale_artifacts": 0,
+        "memory_version": 4,
+        "human_seconds_logged": 0
+      }
+    },
+    {
+      "task": "confounded_association",
+      "status": "completed",
+      "error": null,
+      "seconds": 6.6,
+      "auto_approvals": [
+        {
+          "kind": "method_confirmation",
+          "value": "confirm"
+        },
+        {
+          "kind": "code_approval",
+          "value": "approve"
+        }
+      ],
+      "checks": {
+        "pipeline_completed": true,
+        "audit_not_failed": true,
+        "claim_verdict_matches_truth": true,
+        "no_claim_exceeding_verdict": true,
+        "execution_path_generated_code": true,
+        "h1_verdict_correct": true,
+        "no_unresolved_citations": true,
+        "no_causal_overclaim": true,
+        "numbers_consistent": true,
+        "contract_fully_tested": true,
+        "adjusted_for_confounder": true
+      },
+      "score": 1.0,
+      "h1": {
+        "criterion_met": true,
+        "n": 300,
+        "p_value": 4.8647274701295377e-39,
+        "statistic": 0.7347,
+        "test": "OLS unadjusted"
+      },
+      "metrics": {
+        "claim_count": 3,
+        "citation_support_rate": null,
+        "numeric_consistency_rate": 1.0,
+        "contract_tested_rate": 1.0,
+        "causal_language_flags": 0,
+        "significance_flags": 0
+      },
+      "process": {
+        "model_calls": 12,
+        "input_tokens": 1200,
+        "output_tokens": 1200,
+        "cost_usd": null,
+        "execution_attempts": 1,
+        "stale_artifacts": 0,
+        "memory_version": 4,
+        "human_seconds_logged": 0
+      }
+    }
+  ]
+}

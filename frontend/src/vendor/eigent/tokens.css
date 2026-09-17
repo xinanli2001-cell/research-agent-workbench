@@ -1,0 +1,13 @@
+/* Adapted from Eigent src/style/token.css, Apache-2.0.
+ * Copyright 2026 @ Eigent.AI. Modified 2026-09-14: selected neutral palette;
+ * renamed with an eigent prefix. See public/licenses/eigent.txt. */
+:root {
+  --eigent-primary-1: #f5f5f5;
+  --eigent-primary-2: #eeeeee;
+  --eigent-primary-3: #cccccc;
+  --eigent-primary-6: #666666;
+  --eigent-primary-7: #444444;
+  --eigent-primary-10: #111111;
+  --eigent-primary-default: #222222;
+  --eigent-white: #ffffff;
+}
