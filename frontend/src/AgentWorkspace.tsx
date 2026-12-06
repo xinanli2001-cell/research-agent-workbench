@@ -40,11 +40,14 @@ const requirementDrafts = new Map<string, string>()
 
 const supportedUploadExtensions = new Set(['pdf', 'docx', 'md', 'markdown', 'txt', 'bib', 'csv', 'tsv', 'xlsx', 'py', 'json'])
 const activeRunStatuses = new Set(['queued', 'running', 'waiting_user', 'waiting_resource', 'stopping', 'stop_unconfirmed', 'paused', 'reconciliation'])
+const shortStageLabels: Record<string, string> = { S1: '问题', S2: '文献', S3: '设计', S4: '执行', S5: '分析', S6: '写作', S7: '审查' }
 const kindLabels: Record<string, string> = {
   manuscript: '稿件', document: '文档', literature: '文献', article: '文章', pdf: 'PDF', docx: 'DOCX',
-  text: '文本', dataset: '数据集', code: '代码', chart: '图表', plan: '计划', execution_record: '执行记录',
+  text: '文本', dataset: '数据集', code: '代码', analysis: '分析', chart: '图表', plan: '计划', execution_record: '执行记录',
+  demo_stage: '演示阶段', demo_review_report: '演示审查报告',
   research_plan: '研究计划', review_report: '审查报告', review_synthesis: '审查汇总',
   analysis_contract: '执行契约', execution_attempt: '代码尝试', evaluation_report: '自动评估', stage_output: '阶段产物', experiment_audit: '实验审计', claim_verdicts: '主张判定',
+  novelty_check: '文献查新', manuscript_audit: '稿件冷读审计', kill_argument: '致命反驳检查',
   method_confirmation: '设计确认', code_approval: '代码批准', human_execution: '人工任务',
 }
 const reasonLabels: Record<string, string> = {
@@ -60,7 +63,12 @@ const eventTypeLabels: Record<string, string> = {
   source_added: '来源已登记', 'source.added': '来源已登记', inbox_created: '需要你的判断', 'inbox.created': '需要你的判断',
   'memory.updated': '研究记忆已更新', 'memory.missing': '研究记忆未更新', 'evidence.extracted': '证据已提取', 'evidence.added': '证据已登记',
   'search.completed': '文献检索完成', 'execution.attempt': '分析代码已运行', 'execution.fallback': '改用固定统计', 'execution.drift': '执行未覆盖设计',
-  'assurance.experiment_audit': '实验完整性审计', 'assurance.claim_verdicts': '结果-主张判定', 'tool.read': '已读取资料', 'run.completed': '运行已结束', 'run.command': '运行操作', 'run.recovered': '运行已恢复', 'artifact.decision': '产物决定已记录',
+  'assurance.experiment_audit': '实验完整性审计', 'assurance.claim_verdicts': '结果-主张判定', 'assurance.novelty_check': '文献查新检查',
+  'assurance.manuscript_audit': '零上下文稿件审计', 'assurance.kill_argument': '致命反驳检查', 'assurance.manuscript_revised': '稿件自动返修',
+  'assurance.review_converged': '复审收敛结束', 'assurance.review_cap_reached': '已达返修轮数上限', 'assurance.memory_clamped': '记忆按判定收紧',
+  'source.oa_upgraded': '已拉取开放获取全文', 'artifact.stale_propagated': '按依赖图标记待复核', 'operation.reconciled': '未知调用已人工核对',
+  'claim.extracted': '候选主张已提取入账', 'issue.extracted': '审查问题已导入', 'claim.semantic_prechecked': '主张语义预核验完成',
+  'tool.read': '已读取资料', 'run.completed': '运行已结束', 'run.command': '运行操作', 'run.recovered': '运行已恢复', 'artifact.decision': '产物决定已记录',
 }
 
 function formatDate(value?: string) {
@@ -223,8 +231,23 @@ export function AgentWorkspace({ snapshot, activeStage, setActiveStage, onModal,
     <section className="wb-main-flow">
       <section className="wb-panel wb-plan-panel" aria-labelledby="wb-plan-title">
         <div className="wb-panel-heading">
-          <h2 id="wb-plan-title">查看阶段</h2>
-          <button className="wb-ghost-button" onClick={() => setPlanExpanded(value => !value)} aria-expanded={planExpanded}>{planExpanded ? '收起计划' : '展开计划'}<ChevronDown size={15} className={planExpanded ? 'wb-rotated' : ''} /></button>
+          <h2 id="wb-plan-title">研究阶段</h2>
+          <button className="wb-ghost-button" onClick={() => setPlanExpanded(value => !value)} aria-expanded={planExpanded}>{planExpanded ? '收起计划' : '展开全部阶段'}<ChevronDown size={15} className={planExpanded ? 'wb-rotated' : ''} /></button>
+        </div>
+        <div className="wb-stage-stepper" role="list" aria-label="七阶段进度概览">
+          {stages.map(item => (
+            <button
+              key={item.id}
+              type="button"
+              className={`wb-stepper-pill status-${item.status || 'pending'} ${item.id === activeStage ? 'is-active' : ''}`}
+              onClick={() => setActiveStage(item.id)}
+              title={`${item.id} ${item.title || stageNames[item.id]} · ${humanStatus(item.status)}`}
+            >
+              <span className="wb-stepper-dot" />
+              <span className="wb-stepper-code">{item.id}</span>
+              <span className="wb-stepper-name">{shortStageLabels[item.id] || item.title || stageNames[item.id] || item.id}</span>
+            </button>
+          ))}
         </div>
         <button className="wb-current-stage" onClick={() => setPlanExpanded(value => !value)} aria-expanded={planExpanded} aria-label={`查看阶段：${viewedStage?.title || activeStage}`}>
           <span className={`wb-stage-mark wb-stage-${viewedStage?.status || 'pending'}`}><span>{viewedStage ? String(stages.indexOf(viewedStage) + 1).padStart(2, '0') : '—'}</span></span>
@@ -245,7 +268,7 @@ export function AgentWorkspace({ snapshot, activeStage, setActiveStage, onModal,
           <span className="wb-feed-count">{events.length} 条</span>
         </div>
         {events.length ? <div className="wb-feed-list">{events.slice(0, feedExpanded ? events.length : 4).map(event => <article className="wb-feed-item" key={event.id}>
-          <span className="wb-feed-dot" /><div><div className="wb-feed-meta"><span>{humanEventType(event.type)}</span><time>{formatDate(event.created_at)}</time></div><p>{({ 'Project created': '研究任务已创建。', 'Project updated': '研究目标与计划版本已更新。', 'Source added': '已登记资料来源，可继续阅读与摘录。', 'Artifact created': '新产物已保存，可在右侧预览。' } as Record<string, string>)[event.message] || event.message}</p></div>
+          <span className="wb-feed-dot" /><div><div className="wb-feed-meta"><span>{humanEventType(event.type)}</span><time>{formatDate(event.created_at)}</time></div><p>{({ 'Project created': '研究任务已创建。', 'Project updated': '研究目标与计划版本已更新。', 'Source added': '已登记资料来源，可继续阅读与摘录。', 'Artifact created': '新产物已保存，可在右侧预览。', 'Run created': '运行记录已创建并加入队列。', 'Run completed': '本轮运行已完成。' } as Record<string, string>)[event.message] || event.message}</p></div>
         </article>)}{events.length > 4 && <button className="wb-inline-action" onClick={() => setFeedExpanded(value => !value)}>{feedExpanded ? '收起工作记录' : `查看全部 ${events.length} 条记录`}<ChevronDown size={14} className={feedExpanded ? 'wb-rotated' : ''} /></button>}</div> : <div className="wb-empty"><Clock3 size={17} /><span>服务端尚未记录工作事件</span><small>推进研究后，真实事件会出现在这里。</small></div>}
         {displayedRun && <div className="wb-run-line"><span className={`wb-run-dot wb-run-${displayedRun.status}`} /><span>{activeRun ? '当前运行：' : '最近运行：'}{humanStatus(displayedRun.status)}</span><span className="wb-run-version">计划 v{displayedRun.plan_version} · {formatDate(displayedRun.started_at)}</span>{activeRun && <button className="wb-run-action" onClick={() => onNavigate('runs')}>前往运行记录</button>}</div>}
       </section>

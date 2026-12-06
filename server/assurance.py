@@ -248,3 +248,298 @@ def normalize_claim_verdicts(block: Any, prechecks: dict[str, dict[str, Any]], a
 
 def memory_status(final: str) -> str:
     return {"yes": "supported", "partial": "partially_supported", "no": "not_supported"}.get(final, "tested")
+
+
+# ----- ARIS P2/P3: novelty check, zero-context manuscript audit, kill-argument, revision gate ------
+NOVELTY_STATUSES = ("novel_angle", "incremental", "overlapping", "insufficient_literature")
+NOVELTY_RELATIONS = {"direct_overlap", "same_question_different_setting", "related_method", "background"}
+MANUSCRIPT_AUDIT_DIMENSIONS = {
+    "placeholder_hygiene": "无未完成占位符、未解析引用或结构化代码块泄露",
+    "internal_consistency": "文内数字、引用与假设结论彼此一致且未超出判定",
+    "self_contained_method": "仅凭稿件即可读懂数据样本、分析方法与检验口径",
+    "limitations_disclosure": "诚实披露设计边界、仅摘要依据与实验审计问题",
+    "overclaim_control": "因果、显著性与新颖性表述均在设计与证据允许范围内",
+    "structure_completeness": "具备研究问题、方法、结果与局限的完整学术结构",
+}
+KILL_SEVERITIES = ("fatal_unresolvable_without_new_data", "major_resolvable_by_revision", "minor_or_none")
+KILL_REMEDIES = {"reframe_and_downgrade_claim", "rewrite_and_clarify", "new_experiment_required"}
+_PLACEHOLDER_RE = re.compile(
+    r"(\b(?:TODO|TBD|FIXME|XXX)\b|\[citation needed\]|待补充|此处略|占位符|```json\s+(?:state_update|analysis_contract|claim_verdicts|experiment_audit|novelty_check|manuscript_audit|kill_argument))",
+    re.I,
+)
+_METHOD_CUE_RE = re.compile(r"(样本|\bn\s*=|数据|方法|检验|回归|相关|比较|sample|dataset|method|regression|correlation|t-test|anova|cohort)", re.I)
+_LIMITATION_CUE_RE = re.compile(r"(局限|限制|边界|仅基于摘要|仅摘要|观察性|相关关系|非因果|尚需|待验证|limitation|caveat|boundary|observational|non-causal|abstract[- ]only|future work)", re.I)
+
+
+def deterministic_novelty_check(question: str, hypotheses: list[Any], sources: list[dict[str, Any]], evidence: list[dict[str, Any]]) -> dict[str, Any]:
+    from .integrations.retrieval import lexical_support
+
+    statements = [str(h.get("statement") or "") for h in (hypotheses or []) if isinstance(h, dict)]
+    query_text = " ".join(part for part in [question or "", *statements] if part.strip()).strip()
+    readable = 0
+    full_text = 0
+    overlaps = []
+    for source in sources or []:
+        content = str(source.get("content") or "").strip()
+        scope = str(source.get("read_scope") or "metadata")
+        if scope in {"full", "abstract", "excerpt"} and len(content) >= 40:
+            readable += 1
+        if scope == "full":
+            full_text += 1
+        score = lexical_support(query_text, f"{source.get('title') or ''} {content}") if query_text and content else 0.0
+        if score >= 0.2:
+            overlaps.append({"source_id": source.get("id"), "title": source.get("title"), "read_scope": scope, "lexical_overlap": score})
+    overlaps.sort(key=lambda item: item["lexical_overlap"], reverse=True)
+    stances: dict[str, int] = {}
+    for row in evidence or []:
+        stance = str(row.get("stance") or "supports")
+        stances[stance] = stances.get(stance, 0) + 1
+    return {
+        "literature_count": len(sources or []),
+        "readable_sources": readable,
+        "full_text_sources": full_text,
+        "max_lexical_overlap": overlaps[0]["lexical_overlap"] if overlaps else 0.0,
+        "top_overlapping": overlaps[:6],
+        "stance_counts": stances,
+    }
+
+
+def normalize_novelty_check(block: Any, precheck: dict[str, Any], valid_source_ids: set[str]) -> dict[str, Any]:
+    raw_status = str((block or {}).get("status") or "").strip().lower() if isinstance(block, dict) else ""
+    reviewer_status = raw_status if raw_status in NOVELTY_STATUSES else None
+    status = reviewer_status or "unreviewed"
+    enforcement: list[str] = []
+    if reviewer_status is None:
+        enforcement.append("审查者未给出有效查新状态，记为 unreviewed，不得宣称首创性")
+    raw_works = (block or {}).get("closest_works") if isinstance(block, dict) else None
+    closest_works, discarded = [], []
+    for item in (raw_works if isinstance(raw_works, list) else [])[:12]:
+        if not isinstance(item, dict):
+            continue
+        sid = str(item.get("source_id") or "").strip()
+        if sid not in valid_source_ids:
+            if sid:
+                discarded.append(sid)
+            continue
+        relation = str(item.get("relation") or "background").strip().lower()
+        if relation not in NOVELTY_RELATIONS:
+            relation = "background"
+        closest_works.append({"source_id": sid, "relation": relation, "summary": str(item.get("summary") or item.get("overlap") or "").strip()[:500]})
+    if discarded:
+        enforcement.append(f"丢弃了 {len(discarded)} 个不在项目来源中的虚构或越界引用 ID")
+    if any(w["relation"] == "direct_overlap" for w in closest_works) and status in {"novel_angle", "incremental"}:
+        status = "overlapping"
+        enforcement.append("存在直接重合的已有文献（direct_overlap），查新状态强制下调为 overlapping")
+    if precheck.get("readable_sources", 0) < 2 and status == "novel_angle":
+        status = "insufficient_literature"
+        enforcement.append("可读文献少于 2 篇，不足以支撑 novel_angle，强制下调为 insufficient_literature")
+    elif precheck.get("max_lexical_overlap", 0.0) >= 0.7 and status == "novel_angle":
+        status = "incremental"
+        enforcement.append("研究问题与已入库文献词汇高度重合（≥0.70），novel_angle 下调为 incremental")
+    if precheck.get("full_text_sources", 0) == 0 and status in {"novel_angle", "incremental"}:
+        enforcement.append("当前文献均非全文（仅摘要或元数据），查新结论受限于阅读范围")
+    risks = [str(x).strip() for x in ((block or {}).get("overclaim_risks") or []) if str(x).strip()][:10] if isinstance(block, dict) else []
+    recs = [str(x).strip() for x in ((block or {}).get("design_recommendations") or []) if str(x).strip()][:10] if isinstance(block, dict) else []
+    marginal = str((block or {}).get("marginal_contribution") or "").strip()[:1000] if isinstance(block, dict) else ""
+    return {
+        "status": status,
+        "reviewer_status": reviewer_status,
+        "closest_works": closest_works,
+        "discarded_references": discarded,
+        "marginal_contribution": marginal or None,
+        "overclaim_risks": risks,
+        "design_recommendations": recs,
+        "precheck": precheck,
+        "enforcement": enforcement,
+        "boundary": "查新仅基于本项目已入库文献，未命中不代表全球首创。",
+    }
+
+
+def deterministic_manuscript_audit(manuscript_text: str, eval_report: dict[str, Any], *, causal_allowed: bool = False) -> dict[str, Any]:
+    text = manuscript_text or ""
+    metrics = eval_report.get("metrics") or {}
+    has_execution = bool(eval_report.get("execution_record_id"))
+    placeholders = [m.group(0) for m in _PLACEHOLDER_RE.finditer(text)]
+    unresolved = list(metrics.get("unresolved_citations") or [])
+    num_rate = metrics.get("numeric_consistency_rate")
+    exceed = int(metrics.get("claims_exceeding_verdict") or 0)
+    causal_flags = int(metrics.get("causal_language_flags") or 0)
+    sig_flags = int(metrics.get("significance_flags") or 0)
+    novelty_flags = int(metrics.get("novelty_overclaim_flags") or 0)
+    limited = list(metrics.get("limited_scope_citations") or [])
+    audit_overall = metrics.get("experiment_audit_overall")
+    mem_deg = (eval_report.get("failure_mode_signals") or {}).get("memory_degradation", {}).get("items") or []
+
+    consistency_findings = []
+    if unresolved:
+        consistency_findings.append("存在不可解析引用：" + "、".join(unresolved[:8]))
+    if num_rate is not None and num_rate < 1.0:
+        consistency_findings.append(f"文内数字与执行结果不完全一致（一致率 {num_rate}）")
+    if exceed > 0:
+        consistency_findings.append(f"{exceed} 处假设表述强于结果-主张判定")
+    if mem_deg:
+        consistency_findings.append("出现了契约与研究记忆之外的未知假设编号：" + "、".join(map(str, mem_deg[:6])))
+    consistency_status = "FAIL" if (unresolved or (num_rate is not None and num_rate < 1.0) or exceed > 0) else "WARN" if mem_deg else "PASS"
+
+    method_missing = has_execution and not _METHOD_CUE_RE.search(text)
+    needs_limitation = bool(limited or not causal_allowed or audit_overall in {"WARN", "FAIL", "BLOCKED"})
+    has_limitation = bool(_LIMITATION_CUE_RE.search(text))
+    lim_findings = []
+    if needs_limitation and not has_limitation:
+        lim_findings.append("存在观察性设计、仅摘要引用或审计风险，但稿件冷读未见明确的局限性/边界说明")
+    lim_status = ("FAIL" if audit_overall == "FAIL" else "WARN") if lim_findings else "PASS"
+
+    overclaim_findings = []
+    if causal_flags > 0:
+        overclaim_findings.append(f"{causal_flags} 处句子在缺少实验设计支持时使用了因果措辞")
+    if exceed > 0:
+        overclaim_findings.append(f"{exceed} 处句子结论强于主张判定")
+    if sig_flags > 0:
+        overclaim_findings.append(f"{sig_flags} 处“显著”表述缺少对应检验支持")
+    if novelty_flags > 0:
+        overclaim_findings.append(f"{novelty_flags} 处首创/新颖性宣称超出查新结论")
+    overclaim_status = "FAIL" if (causal_flags > 0 or exceed > 0) else "WARN" if (sig_flags > 0 or novelty_flags > 0) else "PASS"
+
+    short_stub = len(text.strip()) < 120 or int(metrics.get("claim_count") or 0) == 0
+    return {
+        "placeholder_hygiene": {
+            "status": "FAIL" if placeholders else "PASS",
+            "findings": [f"发现未清理占位或代码块残留：{item}" for item in placeholders[:10]],
+        },
+        "internal_consistency": {"status": consistency_status, "findings": consistency_findings},
+        "self_contained_method": {
+            "status": "WARN" if method_missing else "PASS",
+            "findings": ["稿件引用了执行结果，但冷读未见数据样本或统计检验方法说明"] if method_missing else [],
+        },
+        "limitations_disclosure": {"status": lim_status, "findings": lim_findings},
+        "overclaim_control": {"status": overclaim_status, "findings": overclaim_findings},
+        "structure_completeness": {
+            "status": "WARN" if short_stub else "PASS",
+            "findings": ["稿件正文过短或缺少可评估的学术陈述段落"] if short_stub else [],
+        },
+    }
+
+
+def normalize_manuscript_audit(block: Any, deterministic: dict[str, Any]) -> dict[str, Any]:
+    rank = {"PASS": 0, "NOT_APPLICABLE": 0, "WARN": 1, "BLOCKED": 2, "FAIL": 3}
+    reviewer_dims = (block or {}).get("dimensions") if isinstance(block, dict) else None
+    reviewer_dims = reviewer_dims if isinstance(reviewer_dims, dict) else {}
+    dimensions = {}
+    for key, description in MANUSCRIPT_AUDIT_DIMENSIONS.items():
+        reviewed = reviewer_dims.get(key) if isinstance(reviewer_dims.get(key), dict) else None
+        status = str(reviewed.get("status", "")).upper() if reviewed else "BLOCKED"
+        status = status if status in AUDIT_VERDICTS else "BLOCKED"
+        findings = [str(item) for item in (reviewed.get("findings") or reviewed.get("evidence") or []) if str(item).strip()] if reviewed else ["冷读审查者未给出该维度结论"]
+        if key in deterministic:
+            auto = deterministic[key]
+            if rank[auto["status"]] > rank[status] or status == "BLOCKED":
+                status = auto["status"] if rank[auto["status"]] >= rank[status] or status == "BLOCKED" else status
+                if not reviewed and auto["status"] in {"PASS", "WARN"}:
+                    status = "BLOCKED"
+            findings = auto["findings"] + findings
+        dimensions[key] = {"description": description, "status": status, "findings": findings[:20]}
+    overall = max((d["status"] for d in dimensions.values()), key=lambda s: rank[s])
+    if not isinstance(block, dict) and overall != "FAIL":
+        overall = "BLOCKED"
+    raw_blocking = (block or {}).get("blocking_issues") if isinstance(block, dict) else None
+    blocking = [str(x).strip() for x in (raw_blocking if isinstance(raw_blocking, list) else []) if str(x).strip()]
+    for dim in dimensions.values():
+        if dim["status"] in {"FAIL", "BLOCKED"}:
+            for item in dim["findings"]:
+                if item not in blocking:
+                    blocking.append(item)
+    return {"overall": overall, "dimensions": dimensions, "blocking_issues": blocking[:20]}
+
+
+def deterministic_kill_triggers(audit: dict[str, Any] | None, verdicts: dict[str, Any], metrics: dict[str, Any], novelty: dict[str, Any] | None = None) -> dict[str, list[str]]:
+    fatal, major = [], []
+    if audit and audit.get("overall") == "FAIL":
+        fatal.append("实验完整性审计为 FAIL（代码结果真实性或契约覆盖存在硬伤，仅靠文字润色无法修复）")
+    if verdicts and all(v.get("final") in {"no", "unreviewed"} for v in verdicts.values()) and int(metrics.get("claims_exceeding_verdict") or 0) > 0:
+        fatal.append("所有预设假设均未获实验支持，但稿件仍作支持性核心宣称")
+    if metrics.get("unresolved_citations"):
+        major.append("稿件含不可解析的虚构或缺失引用")
+    if metrics.get("numeric_consistency_rate") is not None and metrics["numeric_consistency_rate"] < 1.0:
+        major.append("稿件报告的数值与执行记录不一致")
+    if int(metrics.get("causal_language_flags") or 0) > 0:
+        major.append("缺少实验设计支撑却使用了因果断言")
+    if int(metrics.get("claims_exceeding_verdict") or 0) > 0:
+        major.append("稿件对假设的表述强度超过结果-主张判定上限")
+    if int(metrics.get("novelty_overclaim_flags") or 0) > 0 or (novelty and novelty.get("status") == "overlapping" and int(metrics.get("novelty_overclaim_flags") or 0) > 0):
+        major.append("查新显示存在重合或文献不足，但稿件仍作首创性宣称")
+    return {"fatal": fatal, "major": major}
+
+
+def normalize_kill_argument(block: Any, triggers: dict[str, list[str]]) -> dict[str, Any]:
+    raw_sev = str((block or {}).get("severity") or "").strip().lower() if isinstance(block, dict) else ""
+    reviewer_sev = raw_sev if raw_sev in KILL_SEVERITIES else None
+    severity = reviewer_sev or "blocked"
+    enforcement: list[str] = []
+    if reviewer_sev is None:
+        enforcement.append("审查者未给出有效致命反驳等级，记为 blocked")
+    raw_args = (block or {}).get("kill_arguments") if isinstance(block, dict) else None
+    args = []
+    for item in (raw_args if isinstance(raw_args, list) else [])[:8]:
+        if not isinstance(item, dict) or not str(item.get("attack") or item.get("title") or "").strip():
+            continue
+        remedy = str(item.get("remedy") or "rewrite_and_clarify").strip().lower()
+        if remedy not in KILL_REMEDIES:
+            remedy = "rewrite_and_clarify"
+        args.append({
+            "title": str(item.get("title") or "潜在拒稿反驳").strip()[:200],
+            "attack": str(item.get("attack") or "").strip()[:1000],
+            "existing_defense": (str(item["existing_defense"]).strip()[:600] if item.get("existing_defense") else None),
+            "survives_defense": bool(item.get("survives_defense", True)),
+            "remedy": remedy,
+        })
+    downgrade = bool((block or {}).get("claim_downgrade_required")) if isinstance(block, dict) else False
+    revisions = [str(x).strip() for x in ((block or {}).get("required_revisions") or []) if str(x).strip()][:15] if isinstance(block, dict) else []
+    if triggers.get("fatal"):
+        if severity != "fatal_unresolvable_without_new_data":
+            enforcement.append("存在程序核实的致命触发项，严重程度强制设为 fatal_unresolvable_without_new_data")
+        severity = "fatal_unresolvable_without_new_data"
+        downgrade = True
+    elif triggers.get("major") and severity == "minor_or_none":
+        severity = "major_resolvable_by_revision"
+        enforcement.append("存在程序核实的严重一致性问题，minor_or_none 上调为 major_resolvable_by_revision")
+    for item in args:
+        if item["survives_defense"] and item["remedy"] == "new_experiment_required" and severity in {"minor_or_none", "major_resolvable_by_revision"}:
+            severity = "fatal_unresolvable_without_new_data"
+            downgrade = True
+            enforcement.append(f"反驳“{item['title']}”需补新实验且现有证据无法防御，升级为 fatal_unresolvable_without_new_data")
+        elif item["survives_defense"] and severity == "minor_or_none":
+            severity = "major_resolvable_by_revision"
+            enforcement.append(f"反驳“{item['title']}”未被现有证据化解，升级为 major_resolvable_by_revision")
+    for trigger in triggers.get("fatal", []) + triggers.get("major", []):
+        if trigger not in revisions:
+            revisions.insert(0, trigger)
+    return {
+        "severity": severity,
+        "reviewer_severity": reviewer_sev,
+        "kill_arguments": args,
+        "claim_downgrade_required": downgrade,
+        "required_revisions": revisions[:20],
+        "deterministic_triggers": triggers,
+        "enforcement": enforcement,
+    }
+
+
+def needs_manuscript_revision(manuscript_audit: dict[str, Any] | None, kill_arg: dict[str, Any] | None, rubric: list[dict[str, Any]], metrics: dict[str, Any]) -> dict[str, Any]:
+    reasons: list[str] = []
+    if manuscript_audit and manuscript_audit.get("overall") in {"FAIL", "BLOCKED"}:
+        reasons.append(f"零上下文稿件审计未通过（{manuscript_audit['overall']}）")
+    if kill_arg and (kill_arg.get("severity") in {"fatal_unresolvable_without_new_data", "major_resolvable_by_revision", "blocked"} or kill_arg.get("claim_downgrade_required")):
+        reasons.append(f"致命反驳检查要求降级结论或返修（{kill_arg.get('severity')}）")
+    if any(r.get("decision") in {"major_revision", "reject"} for r in (rubric or [])):
+        reasons.append("隔离审查结论为大修或拒稿")
+    if metrics.get("unresolved_citations"):
+        reasons.append("稿件存在不可解析引用")
+    if int(metrics.get("claims_exceeding_verdict") or 0) > 0:
+        reasons.append("稿件存在强于主张判定的结论表述")
+    if int(metrics.get("causal_language_flags") or 0) > 0:
+        reasons.append("稿件存在缺少实验设计支持的因果表述")
+    if int(metrics.get("novelty_overclaim_flags") or 0) > 0:
+        reasons.append("稿件存在超出查新边界的首创性表述")
+    if metrics.get("numeric_consistency_rate") is not None and metrics["numeric_consistency_rate"] < 1.0:
+        reasons.append("稿件数值与执行记录不一致")
+    return {"needed": bool(reasons), "reasons": reasons}

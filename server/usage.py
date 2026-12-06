@@ -44,6 +44,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "reviewer_output_price_per_million": None,
     "experiment_audit_enabled": True,
     "result_claim_gate_enabled": True,
+    "novelty_check_enabled": True,
+    "manuscript_audit_enabled": True,
+    "kill_argument_enabled": True,
+    "max_review_rounds": 2,
+    "oa_fulltext_enabled": True,
 }
 
 
@@ -360,7 +365,9 @@ def usage_report(db, project_id: str | None = None, data_dir: str | Path | None 
         if op["status"] in {"unknown", "sending", "billingpending", "billing_pending", "pending"} or (op["status"] == "failed" and cost is None):
             group["uncertain"] = True
         if len(recent) < 50:
+            reconcilable = op["status"] in {"unknown", "sending", "billingpending", "billing_pending", "pending"} or (op["status"] == "failed" and cost is None)
             recent.append({"id": op["id"], "project_id": op["project_id"], "project_title": op["project_title"],
+                           "run_id": op["run_id"], "error": op["error"], "reconcilable": reconcilable,
                            "provider_id": key[0], "model": key[1], "api_protocol": key[2], "status": op["status"],
                            "input_tokens": int(usage["input_tokens"]) if usage and usage["input_tokens"] is not None else None,
                            "output_tokens": int(usage["output_tokens"]) if usage and usage["output_tokens"] is not None else None,

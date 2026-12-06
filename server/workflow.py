@@ -156,10 +156,21 @@ class Workflow:
         self._write_object(project_id, "sources", digest, content.encode("utf-8"), ".txt")
         with self.db.transaction() as conn:
             conn.execute("INSERT INTO sources(id,project_id,title,filename,kind,doi,url,content,read_scope,sha256,version,created_at,metadata) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", (sid, project_id, title, filename, kind, doi, url, content, read_scope, digest, version, ts, dumps(stored_metadata)))
+            impacted: list[str] = []
             if version > 1:
-                conn.execute("UPDATE artifacts SET stale=1,acceptance_status='needs_review' WHERE project_id=?", (project_id,))
-                conn.execute("UPDATE projects SET plan_version=plan_version+1,status='paused' WHERE id=?", (project_id,))
-        self.db.event(project_id, "source.added", "Source added", {"source_id": sid, "version": version})
+                old_ids = [r["id"] for r in conn.execute("SELECT id FROM sources WHERE project_id=? AND title=? AND id<>?", (project_id, title, sid)).fetchall()]
+                impacted = self._propagate_staleness(conn, project_id, old_ids)
+                plan_impacted = bool(impacted) and bool(conn.execute(
+                    f"SELECT 1 FROM artifacts WHERE project_id=? AND id IN ({','.join('?' for _ in impacted)}) AND kind IN ('research_plan','analysis_contract') LIMIT 1",
+                    (project_id, *impacted),
+                ).fetchone())
+                if plan_impacted:
+                    conn.execute("UPDATE projects SET plan_version=plan_version+1,status='paused',updated_at=? WHERE id=?", (ts, project_id))
+                elif impacted:
+                    conn.execute("UPDATE projects SET updated_at=? WHERE id=?", (ts, project_id))
+        self.db.event(project_id, "source.added", "Source added", {"source_id": sid, "version": version, "impacted_artifacts": impacted})
+        if version > 1:
+            self.db.event(project_id, "artifact.stale_propagated", f"来源《{title}》更新至 v{version}，按依赖图标记 {len(impacted)} 个下游产物待复核。", {"source_id": sid, "impacted_artifact_ids": impacted})
         return self._source(self.db.one("SELECT * FROM sources WHERE id=?", (sid,)))
 
     def add_file_source(self, project_id: str, filename: str, data: bytes) -> dict[str, Any]:
@@ -395,10 +406,17 @@ class Workflow:
     def create_manuscript(self, project_id: str, content: str, title: str, parent_id: str | None) -> dict[str, Any]:
         self.require_project(project_id)
         deps = [parent_id] if parent_id else []
+        impacted: list[str] = []
         if parent_id:
             parent = self.db.one("SELECT id FROM artifacts WHERE id=? AND project_id=?", (parent_id, project_id))
             if not parent: raise KeyError("parent artifact not found")
-        return self._create_artifact(project_id, "S6", "manuscript", title, content, dependencies=deps, metadata={"origin": "user"})
+            with self.db.transaction() as conn:
+                # Downstream S7 reviews/audits/evaluations of the superseded draft become stale; earlier drafts themselves stay intact for diffing.
+                impacted = self._propagate_staleness(conn, project_id, [parent_id], exclude_kinds={"manuscript"})
+        art = self._create_artifact(project_id, "S6", "manuscript", title, content, dependencies=deps, metadata={"origin": "user"})
+        if impacted:
+            self.db.event(project_id, "artifact.stale_propagated", f"保存新稿件版本 v{art['version']}，标记基于旧稿件的 {len(impacted)} 份审查/评估产物待复核。", {"manuscript_id": art["id"], "impacted_artifact_ids": impacted})
+        return art
 
     def decide_artifact(self, artifact_id: str, value: str, reason: str | None) -> dict[str, Any]:
         row = self.db.one("SELECT * FROM artifacts WHERE id=?", (artifact_id,))
@@ -572,3 +590,262 @@ class Workflow:
             os.fsync(parent_fd)
         finally:
             os.close(parent_fd)
+
+    # ----- DAG dependency graph, OA full-text upgrade, and unknown-operation reconciliation ----------
+    def _build_dag(self, conn, project_id: str) -> tuple[list[dict[str, Any]], list[dict[str, str]], dict[str, set[str]]]:
+        sources = conn.execute("SELECT id,title,kind,read_scope,version,sha256 FROM sources WHERE project_id=? ORDER BY created_at,id", (project_id,)).fetchall()
+        artifacts = conn.execute("SELECT id,stage,kind,title,version,stale,dependencies,metadata FROM artifacts WHERE project_id=? ORDER BY created_at,rowid", (project_id,)).fetchall()
+        nodes: list[dict[str, Any]] = [
+            {"id": s["id"], "node_type": "source", "title": s["title"], "kind": s["kind"], "read_scope": s["read_scope"], "version": s["version"], "stale": False}
+            for s in sources
+        ]
+        known_ids = {s["id"] for s in sources} | {a["id"] for a in artifacts}
+        forward: dict[str, set[str]] = {nid: set() for nid in known_ids}
+        edges: list[dict[str, str]] = []
+        seen_edges: set[tuple[str, str]] = set()
+
+        def add_edge(upstream: str, downstream: str, relation: str = "dependency") -> None:
+            if upstream in known_ids and downstream in known_ids and upstream != downstream and (upstream, downstream) not in seen_edges:
+                seen_edges.add((upstream, downstream))
+                forward.setdefault(upstream, set()).add(downstream)
+                edges.append({"from": upstream, "to": downstream, "relation": relation})
+
+        for art in artifacts:
+            aid = art["id"]
+            nodes.append({
+                "id": aid, "node_type": "artifact", "stage": art["stage"], "kind": art["kind"],
+                "title": art["title"], "version": art["version"], "stale": bool(art["stale"]),
+            })
+            for dep in loads(art["dependencies"], []):
+                if isinstance(dep, str):
+                    add_edge(dep, aid, "dependency")
+            meta = loads(art["metadata"], {})
+            for inp in meta.get("inputs", []) if isinstance(meta, dict) else []:
+                if isinstance(inp, dict) and isinstance(inp.get("source_id"), str):
+                    add_edge(inp["source_id"], aid, "execution_input")
+
+        try:
+            claims = conn.execute("SELECT artifact_id,dependencies FROM key_claims WHERE project_id=?", (project_id,)).fetchall()
+            for claim in claims:
+                for ref in loads(claim["dependencies"], []):
+                    if isinstance(ref, str):
+                        add_edge(ref, claim["artifact_id"], "claim_reference")
+        except Exception:
+            pass
+        return nodes, edges, forward
+
+    def _propagate_staleness(self, conn, project_id: str, root_ids: list[str], *, exclude_kinds: set[str] | None = None) -> list[str]:
+        if not root_ids:
+            return []
+        nodes, _, forward = self._build_dag(conn, project_id)
+        art_by_id = {n["id"]: n for n in nodes if n["node_type"] == "artifact"}
+        visited: set[str] = set()
+        queue = list(root_ids)
+        impacted: list[str] = []
+        while queue:
+            current = queue.pop(0)
+            for nxt in sorted(forward.get(current, ())):
+                if nxt in visited:
+                    continue
+                visited.add(nxt)
+                queue.append(nxt)
+                if nxt in art_by_id and art_by_id[nxt]["kind"] not in (exclude_kinds or set()) and art_by_id[nxt]["kind"] != "execution_attempt":
+                    impacted.append(nxt)
+        if impacted:
+            placeholders = ",".join("?" for _ in impacted)
+            conn.execute(f"UPDATE artifacts SET stale=1,acceptance_status='needs_review' WHERE project_id=? AND id IN ({placeholders})", (project_id, *impacted))
+        return impacted
+
+    def project_dag(self, project_id: str, preview_change: str | None = None) -> dict[str, Any]:
+        self.require_project(project_id)
+        with self.db.lock:
+            nodes, edges, forward = self._build_dag(self.db.conn, project_id)
+        art_ids = [n["id"] for n in nodes if n["node_type"] == "artifact" and n["kind"] != "execution_attempt"]
+        impacted: list[str] = []
+        if preview_change:
+            visited: set[str] = set()
+            queue = [preview_change]
+            while queue:
+                cur = queue.pop(0)
+                for nxt in sorted(forward.get(cur, ())):
+                    if nxt not in visited:
+                        visited.add(nxt)
+                        queue.append(nxt)
+                        if nxt in art_ids:
+                            impacted.append(nxt)
+        return {
+            "project_id": project_id,
+            "nodes": nodes,
+            "edges": edges,
+            "stale_artifact_count": sum(1 for n in nodes if n["node_type"] == "artifact" and n["stale"]),
+            "preview_change": preview_change,
+            "impacted_artifact_ids": impacted,
+            "unaffected_artifact_ids": [aid for aid in art_ids if aid not in set(impacted)] if preview_change else art_ids,
+        }
+
+    def upgrade_source_open_access(self, project_id: str, source_id: str) -> dict[str, Any]:
+        from .integrations import literature
+
+        self.require_project(project_id)
+        source = self.db.one("SELECT * FROM sources WHERE id=? AND project_id=?", (source_id, project_id))
+        if not source:
+            raise KeyError("source not found")
+        if source["read_scope"] == "full":
+            return {"status": "already_full", "source": self._source(source), "message": "该来源已是全文范围。"}
+        meta = loads(source["metadata"], {})
+        oa_url = literature.resolve_open_access_url(doi=source["doi"], url=source["url"], metadata=meta)
+        if not oa_url:
+            return {"status": "no_oa_url", "source": self._source(source), "message": "未找到可用的 HTTPS 开放获取 PDF 链接。"}
+        try:
+            fetched = literature.fetch_open_access_pdf(oa_url)
+        except Exception as exc:
+            return {"status": "unavailable", "reason": str(exc), "url": oa_url, "source": self._source(source), "message": f"拉取开放获取全文失败：{exc}"}
+        if fetched.get("status") != "fetched":
+            reason = fetched.get("reason") or "unavailable"
+            return {"status": "unavailable", "reason": reason, "url": fetched.get("url") or oa_url, "source": self._source(source), "message": f"开放获取 PDF 不可用：{reason}"}
+        extracted = str(fetched.get("content") or "").strip()
+        existing_clean = re.sub(r"\s*\[Source identity:.*?\]\s*$", "", str(source["content"] or ""), flags=re.S).strip()
+        if fetched.get("read_scope") not in {"full", "excerpt"} or len(extracted) <= len(existing_clean):
+            return {"status": "not_upgraded", "reason": "scanned_or_shorter_than_existing", "source": self._source(source), "message": "PDF 为扫描件或可提取文本未超过现有摘要，保留原记录。"}
+
+        pdf_bytes: bytes = fetched["pdf_bytes"]
+        pdf_digest = hashlib.sha256(pdf_bytes).hexdigest()
+        self._write_object(project_id, "sources", pdf_digest, pdf_bytes, ".pdf")
+        identity = f"\n\n[Source identity: title={source['title']}; doi={source['doi'] or ''}; url={source['url'] or ''}]"
+        full_content = extracted + identity
+        text_digest = sha256_text(full_content)
+        clash = self.db.one("SELECT id FROM sources WHERE project_id=? AND sha256=? AND id<>?", (project_id, text_digest, source_id))
+        if clash:
+            full_content = full_content + f"\n[Upgraded source: {source_id}]"
+            text_digest = sha256_text(full_content)
+        self._write_object(project_id, "sources", text_digest, full_content.encode("utf-8"), ".txt")
+        new_meta = {
+            **meta, **(fetched.get("metadata") or {}),
+            "open_access_url": oa_url,
+            "oa_fetched_url": fetched.get("url") or oa_url,
+            "oa_upgraded_at": utcnow(),
+            "previous_read_scope": source["read_scope"],
+            "previous_sha256": source["sha256"],
+            "raw_pdf_path": f"sources/{pdf_digest}.pdf",
+            "raw_pdf_sha256": pdf_digest,
+            "path": f"sources/{text_digest}.txt",
+        }
+        new_version = int(source["version"] or 1) + 1
+        with self.db.transaction() as conn:
+            conn.execute(
+                "UPDATE sources SET content=?,read_scope=?,sha256=?,version=?,metadata=? WHERE id=? AND project_id=?",
+                (full_content, fetched["read_scope"], text_digest, new_version, dumps(new_meta), source_id, project_id),
+            )
+            impacted = self._propagate_staleness(conn, project_id, [source_id])
+        self.db.event(project_id, "source.oa_upgraded", f"已拉取《{source['title']}》开放获取全文（{fetched['read_scope']}，共 {(fetched.get('metadata') or {}).get('page_count', '?')} 页）。",
+                      {"source_id": source_id, "read_scope": fetched["read_scope"], "impacted_artifacts": impacted})
+        return {"status": "upgraded", "source": self._source(self.db.one("SELECT * FROM sources WHERE id=?", (source_id,))), "impacted_artifact_ids": impacted, "message": "已成功升级为开放获取全文。"}
+
+    def fetch_project_open_access(self, project_id: str, limit: int = 5) -> dict[str, Any]:
+        self.require_project(project_id)
+        candidates = self.db.all(
+            "SELECT id,title FROM sources WHERE project_id=? AND read_scope IN ('abstract','metadata') AND kind LIKE 'literature%' ORDER BY created_at DESC,rowid DESC LIMIT ?",
+            (project_id, max(1, min(int(limit), 20))),
+        )
+        upgraded, skipped, errors = [], [], []
+        for row in candidates:
+            res = self.upgrade_source_open_access(project_id, row["id"])
+            if res["status"] == "upgraded":
+                upgraded.append(res["source"])
+            elif res["status"] in {"already_full", "no_oa_url", "not_upgraded"}:
+                skipped.append({"source_id": row["id"], "title": row["title"], "reason": res.get("reason") or res["status"]})
+            else:
+                errors.append({"source_id": row["id"], "title": row["title"], "reason": res.get("reason") or "unavailable"})
+        return {"upgraded": upgraded, "skipped": skipped, "errors": errors}
+
+    def reconcilable_operations(self, project_id: str | None = None) -> list[dict[str, Any]]:
+        if project_id is not None:
+            self.require_project(project_id)
+        where = "COALESCE(o.imported,0)=0 AND (o.status IN ('unknown','sending','billingpending','billing_pending','pending') OR (o.status='failed' AND o.cost_usd IS NULL))"
+        params: list[Any] = []
+        if project_id is not None:
+            where += " AND o.project_id=?"
+            params.append(project_id)
+        rows = self.db.all(
+            f"SELECT o.*, p.title AS project_title, r.amount_usd AS reserved_usd FROM external_operations o "
+            f"LEFT JOIN projects p ON p.id=o.project_id LEFT JOIN budget_reservations r ON r.operation_id=o.id "
+            f"WHERE {where} ORDER BY o.created_at DESC, o.rowid DESC",
+            tuple(params),
+        )
+        return [
+            {
+                "id": r["id"], "project_id": r["project_id"], "project_title": r["project_title"], "run_id": r["run_id"],
+                "status": r["status"], "provider_id": r["provider_id"], "model": r["model"], "api_protocol": r["api_protocol"],
+                "error": r["error"], "reserved_usd": r["reserved_usd"], "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    def reconcile_operation(self, operation_id: str, *, resolution: str, note: str, cost_usd: float = 0.0, input_tokens: int = 0, output_tokens: int = 0) -> dict[str, Any]:
+        clean_note = (note or "").strip()
+        if not clean_note:
+            raise ValueError("请填写核对说明（如服务商后台账单或请求日志结论）")
+        if resolution not in {"not_billed", "billed"}:
+            raise ValueError("resolution must be not_billed or billed")
+        ts = utcnow()
+        with self._dispatch_lock, self.db.transaction() as conn:
+            op = conn.execute("SELECT * FROM external_operations WHERE id=? AND COALESCE(imported,0)=0", (operation_id,)).fetchone()
+            if not op:
+                raise KeyError("operation not found")
+            unresolved = op["status"] in {"unknown", "sending", "billingpending", "billing_pending", "pending"} or (op["status"] == "failed" and op["cost_usd"] is None)
+            if not unresolved:
+                raise ValueError("该调用已完成结算，无需重复核对")
+            prior_result = loads(op["result"], {})
+            if not isinstance(prior_result, dict):
+                prior_result = {}
+            rec_record = {
+                "resolution": resolution, "note": clean_note, "at": ts, "source": "user_attested",
+                "cost_usd": 0.0 if resolution == "not_billed" else float(cost_usd),
+                "input_tokens": int(input_tokens), "output_tokens": int(output_tokens),
+            }
+            prior_result["reconciliation"] = rec_record
+            if resolution == "not_billed":
+                conn.execute("UPDATE external_operations SET status='failed',cost_usd=0,updated_at=?,result=? WHERE id=?", (ts, dumps(prior_result), operation_id))
+                conn.execute("UPDATE budget_reservations SET status='settled',settled_usd=0,amount_micros=0 WHERE operation_id=?", (operation_id,))
+            else:
+                settled = float(Decimal(str(cost_usd)))
+                micros = int((Decimal(str(cost_usd)) * 1_000_000).to_integral_value(rounding=ROUND_CEILING))
+                conn.execute("UPDATE external_operations SET status='known',cost_usd=?,price_configured=1,updated_at=?,result=? WHERE id=?", (settled, ts, dumps(prior_result), operation_id))
+                conn.execute("UPDATE budget_reservations SET status='settled',settled_usd=?,amount_micros=? WHERE operation_id=?", (settled, micros, operation_id))
+                existing_usage = conn.execute("SELECT id FROM usage_records WHERE operation_id=?", (operation_id,)).fetchone()
+                if existing_usage:
+                    conn.execute("UPDATE usage_records SET status='user_reconciled',input_tokens=?,output_tokens=?,cost_usd=? WHERE id=?", (int(input_tokens), int(output_tokens), settled, existing_usage["id"]))
+                else:
+                    conn.execute(
+                        "INSERT INTO usage_records(id,project_id,operation_id,status,input_tokens,output_tokens,cost_usd,created_at,data,provider_id,model,api_protocol) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (new_id("usage_"), op["project_id"], operation_id, "user_reconciled", int(input_tokens), int(output_tokens), settled, ts, dumps({"price_source": "user_reconciled", "note": clean_note}), op["provider_id"], op["model"], op["api_protocol"]),
+                    )
+                if op["run_id"] and settled > 0:
+                    conn.execute("UPDATE runs SET cost_usd=cost_usd+? WHERE id=?", (settled, op["run_id"]))
+
+            run_unlocked = False
+            if op["run_id"]:
+                still_open = conn.execute(
+                    "SELECT 1 FROM external_operations WHERE run_id=? AND COALESCE(imported,0)=0 AND (status IN ('unknown','sending','billingpending','billing_pending','pending') OR (status='failed' AND cost_usd IS NULL)) LIMIT 1",
+                    (op["run_id"],),
+                ).fetchone()
+                if not still_open:
+                    run_row = conn.execute("SELECT status,steps FROM runs WHERE id=?", (op["run_id"],)).fetchone()
+                    if run_row:
+                        steps = loads(run_row["steps"], [])
+                        if steps:
+                            steps[0]["reconcile_epoch"] = int(steps[0].get("reconcile_epoch") or 0) + 1
+                        if run_row["status"] == "reconciliation":
+                            conn.execute("UPDATE runs SET status='paused',steps=?,error='未知调用已人工核对，可恢复或取消运行。' WHERE id=?", (dumps(steps), op["run_id"]))
+                            run_unlocked = True
+                        elif steps:
+                            conn.execute("UPDATE runs SET steps=? WHERE id=?", (dumps(steps), op["run_id"]))
+            proj_still_open = conn.execute(
+                "SELECT 1 FROM external_operations WHERE project_id=? AND COALESCE(imported,0)=0 AND (status IN ('unknown','sending','billingpending','billing_pending','pending') OR (status='failed' AND cost_usd IS NULL)) LIMIT 1",
+                (op["project_id"],),
+            ).fetchone()
+            if not proj_still_open:
+                conn.execute("UPDATE projects SET status='paused',updated_at=? WHERE id=? AND status='reconciliation'", (ts, op["project_id"]))
+
+        self.db.event(op["project_id"], "operation.reconciled", f"外部调用 {operation_id[:12]} 已人工核对（{resolution}）。", {"operation_id": operation_id, "resolution": resolution, "run_unlocked": run_unlocked})
+        return {"operation_id": operation_id, "project_id": op["project_id"], "run_id": op["run_id"], "resolution": resolution, "run_unlocked": run_unlocked}

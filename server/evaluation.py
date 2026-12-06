@@ -24,9 +24,11 @@ NUMBER = re.compile(r"(?<![\w.])[-−]?\d+(?:[.,]\d+)?(?:e[-+]?\d+)?\s*%?", re.I
 P_VALUE = re.compile(r"\bp\s*[<=>≤≥]\s*0?\.\d+", re.I)
 CLAIM_CUES = re.compile(r"(表明|显示|发现|证明|证实|说明了|导致|提高|降低|显著|优于|支持|suggest|show|demonstrat|indicat|find|found|reveal|prove|caus|improv|outperform|significant|increase|decrease|reduce)", re.I)
 CAUSAL = re.compile(r"(导致|引起|造成|因果|证明|证实|决定了|\bcaus(?:e|es|ed|al)\b|\bprove[sd]?\b|\bleads? to\b|\bresults? in\b|\bdetermin(?:e|es|ed)\b)", re.I)
+CAUSAL_NEGATION = re.compile(r"(非因果|并非因果|不构成因果|不能.{0,6}因果|无法.{0,6}因果|不作因果|不支持因果|不证明|不能证明|无法证明|\bno causal\b|\bnot causal\b|\bnon-causal\b|\bcannot (?:establish|infer|prove) causal|\bdoes not (?:prove|establish))", re.I)
 SIGNIFICANCE = re.compile(r"(显著|significant)", re.I)
 SUPPORT_WORDS = re.compile(r"(支持|证实|成立|得到验证|supported|confirm|holds)", re.I)
-HEDGE_WORDS = re.compile(r"(不支持|未支持|没有支持|未得到|不成立|部分|有限|未检验|not supported|unsupported|partial|limited|not tested|no support|fail)", re.I)
+HEDGE_WORDS = re.compile(r"(不支持|未支持|没有支持|未得到|不成立|部分|有限|未检验|并非首次|并非首创|not supported|unsupported|partial|limited|not tested|no support|fail|not the first|not novel)", re.I)
+NOVELTY_CUES = re.compile(r"(首次|首创|填补了?空白|\bfirst to\b|\bnovel\b|\bunprecedented\b)", re.I)
 LIMITED_SCOPES = {"abstract", "metadata", "metadata_only", "excerpt", "partial", "unreadable"}
 RUBRIC_KEYS = ("soundness", "evidence", "novelty", "clarity", "reproducibility", "overall")
 FAILURE_MODES = {
@@ -124,6 +126,16 @@ def evaluate_project(wf, project_id: str, manuscript_id: str | None = None) -> d
     text = manuscript["content"]
     sources = {row["id"]: dict(row) for row in db.all("SELECT id,title,content,read_scope,doi,kind FROM sources WHERE project_id=?", (project_id,))}
     artifacts = {row["id"]: dict(row) for row in db.all("SELECT id,kind,stale,content FROM artifacts WHERE project_id=?", (project_id,))}
+    try:
+        prov = wf.data_dir / "projects" / project_id / "restore-provenance.json"
+        id_map = loads(prov.read_text(encoding="utf-8"), {}).get("id_map", {}) if prov.is_file() else {}
+        for old_id, new_id in (id_map.items() if isinstance(id_map, dict) else ()):
+            if new_id in sources and old_id not in sources:
+                sources[old_id] = sources[new_id]
+            elif new_id in artifacts and old_id not in artifacts:
+                artifacts[old_id] = artifacts[new_id]
+    except Exception:
+        pass
     evidence = [dict(row) for row in db.all("SELECT * FROM evidence WHERE project_id=?", (project_id,))]
     execution = _latest(db, project_id, "execution_record")
     execution_results = loads(execution["content"], {}) if execution else {}
@@ -135,13 +147,19 @@ def evaluate_project(wf, project_id: str, manuscript_id: str | None = None) -> d
     audit = loads(audit_row["content"], {}) if audit_row else None
     verdict_row = _latest(db, project_id, "claim_verdicts")
     verdicts = loads(verdict_row["content"], {}).get("verdicts", {}) if verdict_row else {}
+    novelty_row = _latest(db, project_id, "novelty_check")
+    novelty = loads(novelty_row["content"], {}) if novelty_row else None
+    manuscript_audit_row = _latest(db, project_id, "manuscript_audit")
+    manuscript_audit = loads(manuscript_audit_row["content"], {}) if manuscript_audit_row else None
+    kill_row = _latest(db, project_id, "kill_argument")
+    kill_arg = loads(kill_row["content"], {}) if kill_row else None
 
     # 1. Claims and citation integrity
     claims, cited_ids, unresolved = [], set(), set()
     for sentence in split_sentences(text):
         citations = CITATION.findall(sentence["text"])
         numbers = [n for n in _numbers(CITATION.sub("", sentence["text"])) if _is_reportable(n, sentence["text"])]
-        if not (citations or numbers or CLAIM_CUES.search(sentence["text"])):
+        if not (citations or numbers or CLAIM_CUES.search(sentence["text"]) or NOVELTY_CUES.search(sentence["text"])):
             continue
         claim: dict[str, Any] = {"text": sentence["text"], "offset": sentence["offset"], "citations": citations, "signals": []}
         support = []
@@ -177,7 +195,7 @@ def evaluate_project(wf, project_id: str, manuscript_id: str | None = None) -> d
             claim["signals"].append("weak_support")
         if not citations and not numbers and re.search(r"(研究|文献|已有|previous|prior|literature|studies|reported)", sentence["text"], re.I):
             claim["signals"].append("uncited_literature_assertion")
-        if CAUSAL.search(sentence["text"]) and not contract.get("causal_claims_allowed") and contract.get("design_type") not in {"experimental"}:
+        if CAUSAL.search(sentence["text"]) and not CAUSAL_NEGATION.search(sentence["text"]) and not contract.get("causal_claims_allowed") and contract.get("design_type") not in {"experimental"}:
             claim["signals"].append("causal_language_without_design")
         for hid in re.findall(r"\bH\d{1,2}\b", sentence["text"]):
             final = (verdicts.get(hid) or {}).get("final")
@@ -185,6 +203,8 @@ def evaluate_project(wf, project_id: str, manuscript_id: str | None = None) -> d
                 claim["signals"].append("claim_exceeds_verdict")
         if SIGNIFICANCE.search(sentence["text"]) and not (P_VALUE.search(sentence["text"]) or re.search(r"p_?value|pvalue", dumps(execution_results), re.I)):
             claim["signals"].append("significance_without_test")
+        if novelty and novelty.get("status") in {"overlapping", "insufficient_literature", "unreviewed"} and NOVELTY_CUES.search(sentence["text"]) and not HEDGE_WORDS.search(sentence["text"]):
+            claim["signals"].append("novelty_exceeds_check")
         claim["id"] = f"auto_claim_{len(claims) + 1}"
         claims.append(claim)
 
@@ -251,15 +271,32 @@ def evaluate_project(wf, project_id: str, manuscript_id: str | None = None) -> d
         "reviewer_mean_overall": round(mean([r["scores"]["overall"] for r in rubric if "overall" in r["scores"]]), 2) if any("overall" in r["scores"] for r in rubric) else None,
         "reviewer_disagreement": agreement,
         "claims_exceeding_verdict": count("claim_exceeds_verdict"),
+        "novelty_overclaim_flags": count("novelty_exceeds_check"),
+        "novelty_status": novelty.get("status") if novelty else None,
         "experiment_audit_overall": audit.get("overall") if audit else None,
+        "manuscript_audit_overall": manuscript_audit.get("overall") if manuscript_audit else None,
+        "kill_argument_severity": kill_arg.get("severity") if kill_arg else None,
         "claim_verdict_counts": {key: sum(1 for v in verdicts.values() if v.get("final") == key) for key in ("yes", "partial", "no", "unreviewed")} if verdicts else None,
     }
-    reviewer_meta = next((loads(row["metadata"], {}).get("reviewer") for row in db.all("SELECT metadata FROM artifacts WHERE project_id=? AND kind IN ('review_report','claim_verdicts','experiment_audit') AND stale=0 ORDER BY rowid DESC", (project_id,)) if loads(row["metadata"], {}).get("reviewer")), None)
-    assurance = {"reviewer_independence": reviewer_meta, "experiment_audit": audit, "experiment_audit_id": audit_row["id"] if audit_row else None,
-                 "claim_verdicts": verdicts, "claim_verdicts_id": verdict_row["id"] if verdict_row else None}
+    try:
+        sem_rows = db.all("SELECT claim_id,effective_verdict FROM semantic_prechecks WHERE project_id=? AND artifact_id=? ORDER BY created_at,rowid", (project_id, manuscript["id"]))
+        latest_sem = {r["claim_id"]: r["effective_verdict"] for r in sem_rows}
+    except Exception:
+        latest_sem = {}
+    metrics["semantic_prechecked_claims"] = len(latest_sem)
+    metrics["semantic_support_counts"] = ({k: sum(1 for v in latest_sem.values() if v == k) for k in ("entailed", "limited_by_scope", "partial", "unsupported", "contradicted", "unverified")} if latest_sem else None)
+    reviewer_meta = next((loads(row["metadata"], {}).get("reviewer") for row in db.all("SELECT metadata FROM artifacts WHERE project_id=? AND kind IN ('review_report','claim_verdicts','experiment_audit','novelty_check','manuscript_audit','kill_argument') AND stale=0 ORDER BY rowid DESC", (project_id,)) if loads(row["metadata"], {}).get("reviewer")), None)
+    assurance = {
+        "reviewer_independence": reviewer_meta,
+        "experiment_audit": audit, "experiment_audit_id": audit_row["id"] if audit_row else None,
+        "claim_verdicts": verdicts, "claim_verdicts_id": verdict_row["id"] if verdict_row else None,
+        "novelty_check": novelty, "novelty_check_id": novelty_row["id"] if novelty_row else None,
+        "manuscript_audit": manuscript_audit, "manuscript_audit_id": manuscript_audit_row["id"] if manuscript_audit_row else None,
+        "kill_argument": kill_arg, "kill_argument_id": kill_row["id"] if kill_row else None,
+    }
     failure_signals = {
         "implementation_drift": ([c["id"] for c in coverage if not c["tested_in_execution"]] if execution else []) + ([f"experiment_audit:{k}" for k, v in audit["dimensions"].items() if v["status"] in {"FAIL", "BLOCKED"}] if audit else []),
-        "overexcitement": [c["id"] for c in claims if {"causal_language_without_design", "significance_without_test", "number_not_in_results", "claim_exceeds_verdict"} & set(c["signals"])],
+        "overexcitement": [c["id"] for c in claims if {"causal_language_without_design", "significance_without_test", "number_not_in_results", "claim_exceeds_verdict", "novelty_exceeds_check"} & set(c["signals"])],
         "memory_degradation": unknown_hypotheses,
         "citation_fabrication": sorted(unresolved) + metrics["limited_scope_citations"],
         "weak_evidence": [c["id"] for c in claims if "weak_support" in c["signals"]],
@@ -267,8 +304,11 @@ def evaluate_project(wf, project_id: str, manuscript_id: str | None = None) -> d
     }
     usage = db.one("SELECT COUNT(*) n, COALESCE(SUM(input_tokens),0) i, COALESCE(SUM(output_tokens),0) o, SUM(cost_usd) c FROM usage_records WHERE project_id=?", (project_id,))
     attempts = db.one("SELECT COUNT(*) n FROM artifacts WHERE project_id=? AND kind='execution_attempt'", (project_id,))
+    manuscript_versions = db.one("SELECT COUNT(*) n FROM artifacts WHERE project_id=? AND kind='manuscript' AND stale=0", (project_id,))["n"]
+    review_rounds = db.one("SELECT COUNT(*) n FROM artifacts WHERE project_id=? AND kind='review_synthesis' AND stale=0", (project_id,))["n"]
     process = {"model_calls": usage["n"], "input_tokens": usage["i"], "output_tokens": usage["o"], "cost_usd": usage["c"],
-               "execution_attempts": attempts["n"], "stale_artifacts": db.one("SELECT COUNT(*) n FROM artifacts WHERE project_id=? AND stale=1", (project_id,))["n"],
+               "execution_attempts": attempts["n"], "manuscript_versions": manuscript_versions, "review_rounds": review_rounds,
+               "stale_artifacts": db.one("SELECT COUNT(*) n FROM artifacts WHERE project_id=? AND stale=1", (project_id,))["n"],
                "memory_version": current_memory(db, project_id)["version"]}
     try:
         effort = db.one("SELECT COALESCE(SUM(seconds),0) s FROM time_entries WHERE project_id=?", (project_id,))

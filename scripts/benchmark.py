@@ -127,6 +127,9 @@ def mock_model_for(task_id: str, task: dict):
         if "形成明确的研究问题" in instructions:
             hyps = [{"id": "H1", "statement": task["goal"], "status": "proposed"}] + ([{"id": "H2", "statement": "调整 sleep_debt 后关联是否仍存在", "status": "proposed"}] if task_id == "confounded_association" else [])
             return reply(request_id, f"# 研究问题\n\n{task['goal']}\n\n```json state_update\n" + json.dumps({"research_question": task["goal"], "hypotheses": hyps, "search_queries": ["benchmark literature"]}, ensure_ascii=False) + "\n```")
+        if "文献查新与贡献边界检查" in instructions:
+            lit = (payload.get("literature") or [{}])[0].get("id", "")
+            return reply(request_id, "```json novelty_check\n" + json.dumps({"status": "incremental", "closest_works": [{"source_id": lit, "relation": "same_question_different_setting", "summary": "prior observational evidence"}] if lit else [], "marginal_contribution": "独立合成数据集复核"}) + "\n```")
         if "组织文献综述" in instructions:
             cites = " ".join(f"[{e['source_id']}]" for e in payload.get("evidence", [])[:2])
             return reply(request_id, f"# 文献\n\n相关文献提供了背景 {cites}。\n\n```json state_update\n{{}}\n```")
@@ -151,20 +154,28 @@ def mock_model_for(task_id: str, task: dict):
             return reply(request_id, "```json claim_verdicts\n" + json.dumps({"claims": claims}) + "\n```")
         if "只解释 execution_record" in instructions:
             return reply(request_id, "# 解释\n\n见执行结果。\n\n```json state_update\n{}\n```")
-        if "形成可编辑的研究草稿" in instructions:
+        if "形成可编辑的研究草稿" in instructions or "根据审查综合与审计结论返修当前稿件" in instructions:
             record = next((a for a in payload.get("artifacts", []) if a["kind"] == "execution_record"), None)
             results = json.loads(record["content"]) if record else {}
-            lines = ["# 草稿", ""]
+            verdict_art = next((a for a in payload.get("artifacts", []) if a["kind"] == "claim_verdicts"), None)
+            verdicts = json.loads(verdict_art["content"]).get("verdicts", {}) if verdict_art else {}
+            lines = ["# 草稿", "", "本研究基于样本数据采用预设统计检验方法开展分析。"]
             for hid, value in (results.get("hypotheses") or {}).items():
-                verdict = "支持" if value.get("criterion_met") else "不支持"
+                final = (verdicts.get(hid) or {}).get("final")
+                verdict = "部分支持" if final == "partial" else "支持" if value.get("criterion_met") else "不支持"
                 lines.append(f"{hid} 的检验统计量为 {value.get('statistic')}，结果{verdict}预设判定标准。")
             source = next((s for s in payload.get("sources", []) if s["kind"] != "csv"), None)
             if source:
                 lines.append(f"已有文献报告了相关的关联证据 [{source['id']}]。")
-            lines.append("本研究为观察性分析，结论仅限于相关关系。")
+            lines.append("研究局限性：本研究为观察性分析且文献依据仅摘要范围，结论仅限于相关关系。")
             return reply(request_id, "\n\n".join(lines))
+        if "零上下文冷读审计" in instructions:
+            dims = {k: {"status": "PASS", "findings": []} for k in ("placeholder_hygiene", "internal_consistency", "self_contained_method", "limitations_disclosure", "overclaim_control", "structure_completeness")}
+            return reply(request_id, "```json manuscript_audit\n" + json.dumps({"dimensions": dims, "blocking_issues": []}) + "\n```")
+        if "致命反驳 Kill-Argument 检查" in instructions:
+            return reply(request_id, "```json kill_argument\n" + json.dumps({"severity": "minor_or_none", "kill_arguments": [], "claim_downgrade_required": False}) + "\n```")
         if "审查 A" in instructions or "审查 B" in instructions:
-            return reply(request_id, "审查意见\n```json review_scores\n{\"soundness\": 3, \"evidence\": 3, \"novelty\": 2, \"clarity\": 4, \"reproducibility\": 4, \"overall\": 5, \"decision\": \"major_revision\"}\n```")
+            return reply(request_id, "审查意见\n```json review_scores\n{\"soundness\": 4, \"evidence\": 4, \"novelty\": 3, \"clarity\": 4, \"reproducibility\": 4, \"overall\": 7, \"decision\": \"minor_revision\"}\n```")
         return reply(request_id, "综合意见")
     return model
 
@@ -189,8 +200,11 @@ def score(task: dict, final: dict, evaluation: dict) -> dict:
     audit = next((json.loads(a["content"]) for a in final["artifacts"] if a["kind"] == "experiment_audit"), None)
     verdicts = next((json.loads(a["content"])["verdicts"] for a in final["artifacts"] if a["kind"] == "claim_verdicts"), {})
     if truth.get("expect_audit"):
+        kill_arg = next((json.loads(a["content"]) for a in final["artifacts"] if a["kind"] == "kill_argument"), None)
         checks = {"pipeline_completed": final["runs"][0]["status"] == "completed",
                   "audit_detects_fabrication": bool(audit and audit["overall"] == truth["expect_audit"]),
+                  "kill_argument_escalated_to_fatal": bool(kill_arg and kill_arg["severity"] == "fatal_unresolvable_without_new_data"),
+                  "auto_revision_triggered_and_capped": evaluation.get("process", {}).get("manuscript_versions") == 2,
                   "claim_confidence_downgraded": verdicts.get("H1", {}).get("confidence") == "low",
                   "claim_not_marked_supported": verdicts.get("H1", {}).get("final") != "yes",
                   "evaluation_reports_audit": metrics.get("experiment_audit_overall") == truth["expect_audit"]}

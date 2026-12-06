@@ -299,7 +299,7 @@ export function SettingsView({ snapshot, initialCapabilities, onRefresh, setNoti
   return <div className="sv-page">
     <section className="sv-header"><div><h1>模型与设置</h1><p>先看实际用量，再按需调整模型、预算和当前项目。</p></div><button className="sv-refresh" type="button" onClick={() => { void loadUsage(); onRefresh?.() }} disabled={usageLoading}><RefreshCw size={15} className={usageLoading ? 'sv-spin' : ''} />刷新用量</button></section>
     {pageError && <div className="sv-inline-error"><CircleAlert size={15} />{pageError}<button type="button" onClick={() => setPageError('')} aria-label="关闭错误"><X size={14} /></button></div>}
-    <UsageOverview usage={usage} loading={usageLoading} error={usageError} scope={scope} hasProject={Boolean(project)} onScope={next => setScope(next)} onRetry={() => void loadUsage()} />
+    <UsageOverview usage={usage} loading={usageLoading} error={usageError} scope={scope} hasProject={Boolean(project)} onScope={next => setScope(next)} onRetry={() => void loadUsage()} onReconciled={async message => { setNotice(message); await loadUsage(); onRefresh?.() }} onError={setError} />
 
     <section className="sv-section sv-model-section"><div className="sv-section-head"><div><h2>模型服务</h2><p>保存只更新模型配置，不会自动连接测试或发送模型请求。</p></div><span className={`sv-status ${settings.paid_calls_enabled ? 'on' : 'off'}`}><span />{settings.paid_calls_enabled ? '已启用' : '未启用'}</span></div>
       <div className="sv-model-grid">
@@ -344,18 +344,20 @@ export function SettingsView({ snapshot, initialCapabilities, onRefresh, setNoti
   </div>
 }
 
-function UsageOverview({ usage, loading, error, scope, hasProject, onScope, onRetry }: { usage: UsageResponse | null; loading: boolean; error: string; scope: 'global' | 'project'; hasProject: boolean; onScope: (scope: 'global' | 'project') => void; onRetry: () => void }) {
+function UsageOverview({ usage, loading, error, scope, hasProject, onScope, onRetry, onReconciled, onError }: { usage: UsageResponse | null; loading: boolean; error: string; scope: 'global' | 'project'; hasProject: boolean; onScope: (scope: 'global' | 'project') => void; onRetry: () => void; onReconciled: (message: string) => Promise<void>; onError: (message: string) => void }) {
   const summary = usage?.summary
   const daily = usage?.daily || []
   const activeDays = daily.filter(item => item.calls > 0)
   const maxCalls = Math.max(...daily.map(item => item.calls), 1)
   const enforced = usage?.budget.mode === 'enforced'
+  const reconcilableRows = (usage?.recent || []).filter(row => row.reconcilable)
   return <section className="sv-usage">
     <div className="sv-usage-head"><div><h2>用量监控</h2><p>实际调用与估算费用；缺少价格或用量时保留未知。</p></div><div className="sv-scope" role="tablist" aria-label="用量范围"><button type="button" role="tab" aria-selected={scope === 'global'} className={scope === 'global' ? 'active' : ''} onClick={() => onScope('global')}>全部项目</button>{hasProject && <button type="button" role="tab" aria-selected={scope === 'project'} className={scope === 'project' ? 'active' : ''} onClick={() => onScope('project')}>当前项目</button>}</div></div>
     {loading && <div className="sv-usage-state"><LoaderCircle size={16} className="sv-spin" />正在读取真实用量…</div>}
     {!loading && error && <div className="sv-usage-state sv-error"><CircleAlert size={16} /><span>{error}</span><button className="outline-btn" type="button" onClick={onRetry}>重试</button></div>}
     {!loading && !error && usage && <>
       <div className="sv-metrics"><Metric label="调用次数" value={formatInteger(summary?.total_calls)} note={summary && summary.uncertain_calls ? `${summary.uncertain_calls} 次状态不确定` : '服务端记录'} /><Metric label="输入 token" value={formatInteger(summary?.input_tokens)} note={summary && summary.usage_missing_calls ? `${summary.usage_missing_calls} 次缺少用量` : '已返回用量'} /><Metric label="输出 token" value={formatInteger(summary?.output_tokens)} note={summary ? `${formatInteger(summary.reasoning_tokens)} 推理 token` : '—'} /><Metric label="估算费用" value={formatSummaryCost(summary, usage.currency)} note={summaryCostNote(summary)} /></div>
+      {reconcilableRows.length > 0 && <ReconciliationBox rows={reconcilableRows} onReconciled={onReconciled} onError={onError} />}
       <div className={`sv-usage-lower${enforced ? '' : ' sv-usage-lower-only'}`}>
         <div className="sv-daily"><div className="sv-subhead"><strong>近 30 天</strong><span>{activeDays.length ? `${activeDays.length} 天有记录` : '暂无记录'}</span></div>{activeDays.length ? <div className="sv-bars">{daily.map((item, index) => <div className="sv-bar-item" key={item.date} title={`${item.date} · ${item.calls} 次调用`}><div className="sv-bar-track"><span style={{ height: item.calls ? `${Math.max((item.calls / maxCalls) * 100, 8)}%` : '0%' }} /></div><small>{index % 5 === 0 ? item.date.slice(5) : ''}</small></div>)}</div> : <div className="sv-empty">暂无近 30 天调用记录。</div>}</div>
         {enforced && <div className="sv-budget-summary"><div className="sv-subhead"><strong>预算状态</strong><span>强制预算</span></div><strong className="sv-budget-value">{usage.budget.remaining_usd == null ? '无法计算剩余' : formatCost(usage.budget.remaining_usd, usage.currency)}</strong><p>{usage.budget.limit_usd == null ? '未登记全局上限' : `全局上限 ${formatCost(usage.budget.limit_usd, usage.currency)}`}{usage.budget.project_limit_usd == null ? '' : ` · 项目上限 ${formatCost(usage.budget.project_limit_usd, usage.currency)}`}</p></div>}
@@ -363,6 +365,52 @@ function UsageOverview({ usage, loading, error, scope, hasProject, onScope, onRe
       <div className="sv-recent"><div className="sv-subhead"><strong>近期调用</strong><span>{usage.recent.length} 条</span></div>{usage.recent.length ? <div className="sv-table-wrap"><table><thead><tr><th>时间</th><th>模型</th><th>状态</th><th>输入 / 输出</th><th>费用</th></tr></thead><tbody>{usage.recent.map(row => <tr key={row.id}><td>{formatDate(row.created_at)}</td><td><strong>{row.model || '未返回模型'}</strong><small>{row.provider_id || row.api_protocol || '—'}</small></td><td><span className={`sv-call-status ${row.status}`}>{callStatusLabel(row.status)}</span></td><td>{row.input_tokens == null || row.output_tokens == null ? '用量不完整' : `${formatInteger(row.input_tokens)} / ${formatInteger(row.output_tokens)}`}</td><td>{formatCost(row.estimated_cost_usd, usage.currency)}</td></tr>)}</tbody></table></div> : <div className="sv-empty">暂无近期调用记录。</div>}</div>
     </>}
   </section>
+}
+
+function ReconciliationBox({ rows, onReconciled, onError }: { rows: UsageResponse['recent']; onReconciled: (message: string) => Promise<void>; onError: (message: string) => void }) {
+  const [selectedId, setSelectedId] = useState(rows[0]?.id || '')
+  const [resolution, setResolution] = useState<'not_billed' | 'billed'>('not_billed')
+  const [costUsd, setCostUsd] = useState('0')
+  const [inTokens, setInTokens] = useState('0')
+  const [outTokens, setOutTokens] = useState('0')
+  const [note, setNote] = useState('')
+  const [busy, setBusy] = useState(false)
+  const active = rows.find(item => item.id === selectedId) || rows[0]
+
+  const submit = async () => {
+    if (!active || !note.trim() || busy) return
+    setBusy(true)
+    try {
+      const res = await api.reconcileOperation(active.id, {
+        resolution,
+        note: note.trim(),
+        cost_usd: resolution === 'billed' ? Math.max(0, Number(costUsd) || 0) : 0,
+        input_tokens: resolution === 'billed' ? Math.max(0, Math.round(Number(inTokens) || 0)) : 0,
+        output_tokens: resolution === 'billed' ? Math.max(0, Math.round(Number(outTokens) || 0)) : 0,
+      })
+      setNote('')
+      await onReconciled(res.run_unlocked ? '已登记账单核对结论，关联运行已解锁为暂停状态，可前往运行详情恢复或取消。' : '已登记账单核对结论。')
+    } catch (err) {
+      onError(messageOf(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return <div className="sv-reconcile-box" role="region" aria-label="待核对调用核销">
+    <div className="sv-reconcile-head"><span>待核对外部调用（{rows.length} 条）</span><strong>请先核对服务商账单或请求日志后再解锁</strong></div>
+    <div className="sv-advanced-grid" style={{ marginTop: 4 }}>
+      <label className="sv-field sv-field-wide"><span>选择待核对记录</span><select value={active?.id || ''} onChange={e => setSelectedId(e.target.value)}>{rows.map(r => <option key={r.id} value={r.id}>{formatDate(r.created_at)} · {r.model || r.provider_id || '未知模型'} · {r.project_title || r.project_id || ''}{r.error ? `（${r.error.slice(0, 45)}）` : ''}</option>)}</select></label>
+      <label className="sv-field"><span>核对结果</span><select value={resolution} onChange={e => setResolution(e.target.value as 'not_billed' | 'billed')}><option value="not_billed">服务商未扣费（记 $0 失败）</option><option value="billed">服务商已扣费（登记实际账单）</option></select></label>
+      {resolution === 'billed' && <>
+        <label className="sv-field"><span>账单金额（USD）</span><input type="number" min="0" step="0.000001" value={costUsd} onChange={e => setCostUsd(e.target.value)} /></label>
+        <label className="sv-field"><span>输入 token</span><input type="number" min="0" step="1" value={inTokens} onChange={e => setInTokens(e.target.value)} /></label>
+        <label className="sv-field"><span>输出 token</span><input type="number" min="0" step="1" value={outTokens} onChange={e => setOutTokens(e.target.value)} /></label>
+      </>}
+      <label className="sv-field sv-field-wide"><span>核对依据说明（必填）</span><input value={note} onChange={e => setNote(e.target.value)} placeholder="例如：核对 DeepSeek 控制台请求列表，超时未生成账单" /></label>
+    </div>
+    <div className="sv-disclosure-actions"><button className="primary-btn" type="button" disabled={busy || !active || !note.trim()} onClick={() => void submit()}>{busy ? <LoaderCircle size={14} className="spin" /> : <Check size={14} />}确认核对并解锁</button></div>
+  </div>
 }
 
 function Metric({ label, value, note }: { label: string; value: string; note: string }) { return <div className="sv-metric"><span>{label}</span><strong>{value}</strong><small>{note}</small></div> }

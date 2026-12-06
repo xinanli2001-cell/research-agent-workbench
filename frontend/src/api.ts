@@ -1,4 +1,4 @@
-import type { Artifact, Capabilities, DomainId, EvaluationReport, Evidence, InboxItem, Project, ProvidersResponse, ResearchMemory, Run, Settings, Snapshot, Source, UsageResponse } from './types'
+import type { Artifact, Capabilities, DomainId, EvaluationReport, Evidence, InboxItem, Project, ProjectDAG, ProvidersResponse, ResearchMemory, Run, Settings, Snapshot, Source, UsageResponse } from './types'
 
 export type SearchError = string | { provider?: string; code?: string; message?: string; uncertain?: boolean }
 
@@ -40,6 +40,10 @@ export const api = {
   uploadSources: (id: string, files: File[]) => { const body = new FormData(); files.forEach(file => body.append('files', file)); return request<Source[]>(`/api/projects/${encodeURIComponent(id)}/sources`, { method: 'POST', body }) },
   addTextSource: (id: string, body: { title: string; content: string; kind?: string; read_scope?: string }) => request<Source>(`/api/projects/${encodeURIComponent(id)}/sources/text`, { method: 'POST', body: JSON.stringify(body) }),
   search: (id: string, query: string, limit = 5) => request<{ sources: Source[]; errors: SearchError[]; query: string }>(`/api/projects/${encodeURIComponent(id)}/search`, { method: 'POST', body: JSON.stringify({ query, limit }) }),
+  fetchSourceOA: (projectId: string, sourceId: string) => request<{ status: string; source: Source; message: string; impacted_artifact_ids?: string[] }>(`/api/projects/${encodeURIComponent(projectId)}/sources/${encodeURIComponent(sourceId)}/fetch-oa`, { method: 'POST' }),
+  fetchProjectOA: (projectId: string, limit = 5) => request<{ upgraded: Source[]; skipped: Array<{ source_id: string; title: string; reason: string }>; errors: Array<{ source_id: string; title: string; reason: string }> }>(`/api/projects/${encodeURIComponent(projectId)}/sources/fetch-oa`, { method: 'POST', body: JSON.stringify({ limit }) }),
+  projectDag: (projectId: string, previewChange?: string) => request<ProjectDAG>(`/api/projects/${encodeURIComponent(projectId)}/dag${previewChange ? `?preview_change=${encodeURIComponent(previewChange)}` : ''}`),
+  reconcileOperation: (operationId: string, body: { resolution: 'not_billed' | 'billed'; note: string; cost_usd?: number; input_tokens?: number; output_tokens?: number }) => request<{ operation_id: string; resolution: string; run_unlocked: boolean }>(`/api/operations/${encodeURIComponent(operationId)}/reconcile`, { method: 'POST', body: JSON.stringify(body) }),
   evidence: (id: string, body: { source_id: string; claim: string; quote: string; locator: string }) => request<Evidence>(`/api/projects/${encodeURIComponent(id)}/evidence`, { method: 'POST', body: JSON.stringify(body) }),
   run: (id: string, body: { command_id: string; plan_version: number; max_steps?: number; start_stage?: string }) => request<Run>(`/api/projects/${encodeURIComponent(id)}/runs`, { method: 'POST', body: JSON.stringify(body) }),
   command: (id: string, body: { action: 'pause' | 'resume' | 'cancel'; command_id: string }) => request<Run>(`/api/runs/${encodeURIComponent(id)}/command`, { method: 'POST', body: JSON.stringify(body) }),

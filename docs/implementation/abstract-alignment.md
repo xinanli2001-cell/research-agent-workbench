@@ -13,7 +13,7 @@
 | [DeepAnalyze](https://github.com/ruc-datalab/DeepAnalyze) | MIT | Analyze→Code→Execute→Answer 数据分析循环；Docker 沙箱 | 数据概况（`dataprofile.py`）→代码→执行→results.json |
 | [FAROS](https://github.com/OpenNSWM-Lab/FAROS) | 未声明 | PlanPackage 类型化契约；Research Memory；ReviewX 主张-证据-测量一致性审计 | `contracts.py` 执行契约与研究记忆、`evaluation.py` 自动评估 |
 | [Open Science Desktop](https://github.com/ai4s-research/open-science) | MIT | 本地优先、溯源记录、执行需人工批准 | 代码运行前批准、执行尝试逐次留档 |
-| [ARIS / Auto-Research-In-Sleep](https://github.com/wanshuiyin/Auto-claude-code-research-in-sleep)（[arXiv:2605.03042](https://arxiv.org/abs/2605.03042)） | MIT | 执行者与异家族审查者对抗协作；experiment-audit 审计维度；result-to-claim 判定（先程序核对，再审查判定，失败即关闭）；assumption ledger | `assurance.py`、独立审查模型设置、S4 实验审计、S5 结果-主张判定 |
+| [ARIS / Auto-Research-In-Sleep](https://github.com/wanshuiyin/Auto-claude-code-research-in-sleep)（[arXiv:2605.03042](https://arxiv.org/abs/2605.03042)） | MIT | 执行者与异家族审查者对抗协作；experiment-audit 审计维度；result-to-claim 判定（先程序核对，再审查判定，失败即关闭）；assumption ledger；零上下文稿件冷读审计、致命反驳（kill-argument）、文献查新与有上限的自动审稿返修循环 | `assurance.py`、独立审查模型设置、S2 文献查新、S4 实验审计、S5 结果-主张判定、S7 冷读审计/致命反驳/自动返修循环 |
 | [Why LLMs Aren't Scientists Yet](https://arxiv.org/abs/2601.03315) | 论文 | 六类失败模式：训练数据偏好、执行漂移、记忆退化、过度兴奋、领域知识不足、科研品味弱 | 评估报告中的失败模式信号与审稿人 `failure_modes` 字段 |
 
 ## 挑战 → 功能
@@ -52,12 +52,17 @@
 - **S5 结果-主张判定**：先由程序逐个假设核对结果文件中是否有数值记录，再由审查模型判定 yes / partial / no。强制规则：缺少数值记录判 no；预设判定标准未满足时 yes 降为 partial；实验审计 FAIL 时 yes 降为 partial，置信度降为 low；审查者没有给出判定时记为 unreviewed。
 - **判定约束下游**：研究记忆中的假设状态不能强于判定；S5/S6 提示要求措辞不超过判定；自动评估新增"措辞强于判定"信号，并汇总审计结论、判定分布和审查独立性。
 - **数据处理台账**：分析代码必须在 `results.json` 中输出 `assumptions`，与契约的缺失处理等规则对照。
+- **S2 文献查新检查（Novelty Check，2026-12-06）**：检索与证据提取后，先由程序计算研究问题/假设与已入库文献的词汇重合度、可读来源数与全文占比，再交由审查模型评估 `novel_angle | incremental | overlapping | insufficient_literature`。强制规则：自动剔除不在项目来源中的虚构引用 ID；可读文献少于 2 篇时 `novel_angle` 强制下调为 `insufficient_literature`；存在 `direct_overlap` 时强制下调为 `overlapping`；高词汇重合（≥0.70）时下调为 `incremental`。查新结论注入 S3 设计与 S6 写稿，自动评估新增“新颖性宣称超出查新结论”信号。
+- **S7 零上下文稿件审计（Zero-Context Manuscript Audit，2026-12-06）**：剥离研究目标、研究记忆、讨论决策与计划叙述，只把稿件正文与事实清单交给审查模型作冷读检查（占位符残留、内部数字与引用自洽、方法样本独立可读性、局限披露、越界宣称、结构完整性），程序检查与审查结论合并且更严重者胜出，遗漏维度记为 `BLOCKED`。
+- **S7 致命反驳检查（Kill-Argument，2026-12-06）**：针对当前稿件构造最强潜在拒稿反驳，区分 `fatal_unresolvable_without_new_data`（需新实验的致命硬伤）、`major_resolvable_by_revision`（可通过改写与收窄主张化解）和 `minor_or_none`。当实验完整性审计为 `FAIL` 或所有假设均不支持却作正向核心宣称时，程序强制升级为 `fatal_unresolvable_without_new_data` 并要求降级核心结论。
+- **有上限的 S7→S6 自动审稿—返修循环（Bounded Auto-Revision Loop，2026-12-06）**：可配置 `max_review_rounds`（1–3 轮，默认 2 轮）。当冷读审计、致命反驳、隔离审查或自动一致性指标触发返修条件且未达轮数上限时，自动由执行模型生成新版本 `manuscript`（严格保留历史版本供 Diff 对比，禁止编造新实验、新数字或新引用，对无法靠改写解决的硬伤须下调主张并在局限性披露），随后进入下一轮冷读审计与复审；复审收敛或达到上限即停止。
 - 所有审计和判定都是建议性信号，不会阻止导出，也不替代人工主张检查。
 
 ## 验证状态
 
 | 项 | 结果 | 能说明什么 |
 |---|---|---|
+| `pytest`（2026-12-06） | 128 passed | 新增查新强制降级、零上下文隔离、致命反驳升级、自动返修收敛与触顶停止、OA PDF SSRF 防护与全文升级、候选主张/问题提取、AI 语义预核验门禁隔离、精确 DAG 失效传播及未知调用人工核对恢复 |
 | `pytest`（2026-09-17） | 119 passed | 含审查模型路由、密钥分开存储、必须独立审查时暂停、硬编码/死代码/台账检查、判定强制规则、记忆约束、措辞强于判定 |
 | `benchmark.py --mock`（2026-09-17） | 4/4，含反例任务 | 反例中代码直接写入数值：即使脚本审查者给出 PASS，程序检查仍判 FAIL，判定降为 partial/low |
 | `pytest`（2026-09-15） | 111 passed | 核心逻辑、新增的检索解析、契约、记忆、证据定位、代码循环（模拟沙箱）、评估指标、指定起始阶段 |
@@ -65,11 +70,8 @@
 | `scripts/verify_local_workflow.py` | passed | 原有固定配方路径与备份恢复未回归 |
 | 浏览器检查 | 评估面板、研究记忆、代码批准卡片、领域选择可见 | 临时数据目录；未在界面中批准会调用真实模型的步骤 |
 
-## 仍未完成 / 未验证
+## 仍未验证边界（需真实运行实测）
 
-- 尚未用两个真实模型（不同家族）实际运行审计与判定；家族识别基于模型 ID 和服务商字符串，可能判断不准。ARIS 的第二优先级（零上下文稿件审计、kill-argument、有上限的自动审查循环）和第三优先级（查新）尚未实现。
-1. 尚未用真实模型跑 `benchmark.py --live`；真实模型能否写出正确契约、代码与稿件，需要实测。
-2. 词汇重合无法判断语义支持；可以后续加入可选的 LLM 或 NLI 核验，但须与人工检查分开标注。
-3. 开放获取全文自动下载尚未实现，文献证据多为摘要范围。
-4. 恢复备份时，稿件或契约正文中的旧来源 ID 不会被改写。
-5. 复杂分支 DAG、精确的变更影响传播仍按原保守策略处理。
+1. **真实单模型与跨家族双模型实测**：尚未用真实付费 API 跑 `benchmark.py --live`，也尚未用两个不同家族真实模型实测跨模型审计、查新、致命反驳与自动返修循环的实际效果。
+2. **非开放获取文献与扫描件**：付费墙或反爬验证页面不会绕过，仅支持合法 HTTPS 开放获取 PDF；扫描图片 PDF 不做 OCR，保留为 `metadata`/`excerpt` 范围。
+3. **个人净节时验收（M3）**：需通过真实个人科研课题的实际使用与用时登记验证。

@@ -108,8 +108,11 @@ def _pipeline_model(state):
             ]}, ensure_ascii=False) + "\n```")
         if "形成明确的研究问题" in instructions:
             return reply("研究问题正文\n```json state_update\n" + json.dumps({"research_question": "运动时长是否与睡眠质量相关", "hypotheses": [{"id": "H1", "statement": "x 与 y 正相关", "status": "proposed"}], "search_queries": ["exercise sleep quality"]}) + "\n```")
+        if "文献查新与贡献边界检查" in instructions:
+            lit = state["literature_id"]
+            return reply("```json novelty_check\n" + json.dumps({"status": "novel_angle", "closest_works": [{"source_id": lit, "relation": "related_method", "summary": "cohort association"}], "marginal_contribution": "独立小样本验证"}) + "\n```")
         if "组织文献综述" in instructions:
-            assert payload.get("evidence"), "S2 synthesis must receive verified evidence"
+            assert payload.get("evidence") and payload.get("novelty_check"), "S2 synthesis must receive verified evidence and novelty check"
             return reply("文献综述正文\n```json state_update\n{\"key_findings\": [{\"text\": \"已有正相关证据\", \"basis\": \"evidence\"}]}\n```")
         if "提出可供研究者确认的研究设计" in instructions:
             data = payload["data_files"][0]
@@ -140,6 +143,13 @@ def _pipeline_model(state):
             manuscript = (f"# 草稿\n\n已有研究表明运动与睡眠质量正相关 [{lit}]。\n\n分析显示相关系数为 0.987。\n\n补充分析显示效应值为 4.321。\n\n"
                           f"运动导致睡眠质量显著提高 [{fake}]。\n\n```json state_update\n{{}}\n```")
             return reply(manuscript)
+        if "零上下文冷读审计" in instructions:
+            assert "goal" not in payload and "research_memory" not in payload and "decisions" not in payload
+            dims = {k: {"status": "PASS", "findings": []} for k in ("placeholder_hygiene", "internal_consistency", "self_contained_method", "limitations_disclosure", "overclaim_control", "structure_completeness")}
+            return reply("```json manuscript_audit\n" + json.dumps({"dimensions": dims, "blocking_issues": []}) + "\n```")
+        if "致命反驳 Kill-Argument 检查" in instructions:
+            assert payload["deterministic_triggers"]["fatal"]
+            return reply("```json kill_argument\n" + json.dumps({"severity": "minor_or_none", "kill_arguments": [{"title": "混杂偏倚", "attack": "未控制年龄与基线睡眠", "survives_defense": True, "remedy": "reframe_and_downgrade_claim"}], "claim_downgrade_required": False}) + "\n```")
         if "审查 A" in instructions or "审查 B" in instructions:
             assert "auto_checks" in payload
             score = 6 if "审查 A" in instructions else 4
@@ -171,7 +181,7 @@ def test_generated_code_pipeline_with_evidence_memory_contract_and_evaluation(tm
     monkeypatch.setattr(sandbox, "capability", lambda: {"available": True, "image": "mock", "packages": ["pandas"], "network": "none"})
     monkeypatch.setattr(sandbox, "run_script", run_script)
     with live_app(tmp_path, monkeypatch, model=_pipeline_model(state), search=search) as (client, wf):
-        assert client.patch("/api/settings", json={"model": "gpt-test", "reviewer_enabled": True, "reviewer_model": "claude-reviewer", "reviewer_api_key": "reviewer-key", "reviewer_input_price_per_million": 2, "reviewer_output_price_per_million": 2}).json()["has_reviewer_api_key"] is True
+        assert client.patch("/api/settings", json={"model": "gpt-test", "reviewer_enabled": True, "reviewer_model": "claude-reviewer", "reviewer_api_key": "reviewer-key", "reviewer_input_price_per_million": 2, "reviewer_output_price_per_million": 2, "max_review_rounds": 1}).json()["has_reviewer_api_key"] is True
         project = create_live_project(client)
         pid = project["id"]
         client.post(f"/api/projects/{pid}/sources/text", json={"title": "data.csv", "content": "x,y\n1,2\n2,4\n3,5\n", "kind": "csv", "read_scope": "full"})
@@ -212,9 +222,15 @@ def test_generated_code_pipeline_with_evidence_memory_contract_and_evaluation(tm
         assert any("0.987" in finding for finding in audit["dimensions"]["result_existence"]["findings"])
         verdicts = json.loads(next(a for a in final["artifacts"] if a["kind"] == "claim_verdicts")["content"])["verdicts"]
         assert verdicts["H1"]["final"] == "partial" and verdicts["H1"]["confidence"] == "low"
+        novelty = json.loads(next(a for a in final["artifacts"] if a["kind"] == "novelty_check")["content"])
+        assert novelty["status"] == "insufficient_literature", "single abstract source must downgrade novel_angle"
+        ms_audit = json.loads(next(a for a in final["artifacts"] if a["kind"] == "manuscript_audit")["content"])
+        assert ms_audit["overall"] == "FAIL"
+        kill_arg = json.loads(next(a for a in final["artifacts"] if a["kind"] == "kill_argument")["content"])
+        assert kill_arg["severity"] == "fatal_unresolvable_without_new_data" and kill_arg["claim_downgrade_required"] is True
         review = next(a for a in final["artifacts"] if a["kind"] == "review_report")
         assert review["metadata"]["reviewer"]["mode"] == "cross_family"
-        reviewer_calls = [m for m, text in state["models"] if "实验完整性审计" in text or "判断执行结果" in text or "审查 A" in text]
+        reviewer_calls = [m for m, text in state["models"] if any(tag in text for tag in ("实验完整性审计", "判断执行结果", "文献查新", "零上下文冷读审计", "致命反驳 Kill-Argument 检查", "审查 A"))]
         executor_calls = [m for m, text in state["models"] if "编写完整分析脚本" in text or "研究草稿" in text]
         assert set(reviewer_calls) == {"claude-reviewer"} and set(executor_calls) == {"gpt-test"}
         assert "reviewer-key" not in json.dumps(client.get("/api/settings").json())
@@ -254,3 +270,73 @@ def test_domain_selects_providers_and_guidance(tmp_path, monkeypatch):
         client.post(f"/api/projects/{project['id']}/search", json={"query": "q"})
         assert captured["providers"][0] == "pubmed"
         assert any(d["id"] == "cs_ml" for d in client.get("/api/domains").json()["domains"])
+
+
+def _minimal_pdf(body_text: str) -> bytes:
+    stream_data = f"BT /F1 12 Tf 72 720 Td ({body_text}) Tj ET".encode("latin-1")
+    objs = [
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+        b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n",
+        b"4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+        f"5 0 obj << /Length {len(stream_data)} >> stream\n".encode("ascii") + stream_data + b"\nendstream endobj\n",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for obj in objs:
+        offsets.append(len(out))
+        out.extend(obj)
+    xref_pos = len(out)
+    out.extend(f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets[1:]:
+        out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    out.extend(f"trailer << /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"))
+    return bytes(out)
+
+
+def test_open_access_pdf_fetch_ssrf_guards_and_source_upgrade(tmp_path, monkeypatch):
+    import pytest
+    from server.integrations.literature import _safe_public_url, fetch_open_access_pdf
+
+    # Block non-HTTPS, credentials, localhost, private/link-local IPs
+    for bad in ("http://arxiv.org/pdf/2401.00001.pdf", "https://user:pw@oa.example/a.pdf", "https://localhost/a.pdf",
+                "https://127.0.0.1/a.pdf", "https://169.254.169.254/latest", "https://internal.local/a.pdf"):
+        with pytest.raises(ValueError):
+            _safe_public_url(bad, resolve_dns=False)
+
+    pdf_bytes = _minimal_pdf("Full open access paper detailing cohort methods sample N=450 and adjusted regression slopes across follow-up waves.")
+
+    class RawResp:
+        def __init__(self, status_code=200, content=b"", headers=None):
+            self.status_code, self.content, self.headers = status_code, content, headers or {}
+
+    class OAClient:
+        def __init__(self, *a, **kw): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def get(self, url, **kw):
+            if "paywall.example" in url:
+                return RawResp(200, b"<html><body>Sign in to purchase</body></html>", {"content-type": "text/html"})
+            if "evil-redirect.example" in url:
+                return RawResp(302, b"", {"location": "https://127.0.0.1/secret.pdf"})
+            if "oa.example/paper.pdf" in url:
+                return RawResp(200, pdf_bytes, {"content-type": "application/pdf"})
+            raise AssertionError(f"unexpected url {url}")
+
+    monkeypatch.setattr(literature.httpx, "Client", OAClient)
+    assert fetch_open_access_pdf("https://paywall.example/p")["reason"] == "html_landing_or_paywall"
+    with pytest.raises(ValueError, match="blocked non-public"):
+        fetch_open_access_pdf("https://evil-redirect.example/p")
+
+    with live_app(tmp_path, monkeypatch, model=lambda *a, **k: None) as (client, wf):
+        pid = create_live_project(client)["id"]
+        src = wf.add_text_source(pid, "Cohort OA study", "Short abstract.", "literature_metadata", "abstract",
+                                 doi="10.1000/oa1", metadata={"open_access_url": "https://oa.example/paper.pdf"})
+        assert src["read_scope"] == "abstract"
+        res = client.post(f"/api/projects/{pid}/sources/{src['id']}/fetch-oa")
+        assert res.status_code == 200
+        body = res.json()
+        assert body["status"] == "upgraded"
+        assert body["source"]["read_scope"] == "full"
+        assert body["source"]["version"] == 2
+        assert "N=450" in body["source"]["content"]

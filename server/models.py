@@ -101,6 +101,11 @@ class SettingsPatch(BaseModel):
     clear_reviewer_api_key: bool = False
     experiment_audit_enabled: bool | None = None
     result_claim_gate_enabled: bool | None = None
+    novelty_check_enabled: bool | None = None
+    manuscript_audit_enabled: bool | None = None
+    kill_argument_enabled: bool | None = None
+    max_review_rounds: int | None = Field(default=None, ge=1, le=3)
+    oa_fulltext_enabled: bool | None = None
 
     @field_validator("api_base", "reviewer_api_base")
     @classmethod
@@ -122,6 +127,18 @@ class SearchCreate(BaseModel):
     query: str = Field(min_length=1)
     limit: int = Field(default=5, ge=1, le=20)
     providers: list[Literal["crossref", "arxiv", "openalex", "semantic_scholar", "pubmed"]] | None = None
+
+
+class OAFetchBatch(BaseModel):
+    limit: int = Field(default=5, ge=1, le=20)
+
+
+class OperationReconcile(BaseModel):
+    resolution: Literal["not_billed", "billed"]
+    note: str = Field(min_length=1, max_length=2000)
+    cost_usd: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
 
 
 class APIModel(BaseModel):

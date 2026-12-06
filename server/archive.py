@@ -29,7 +29,7 @@ TABLE_ORDER = (
     "events", "external_operations", "budget_reservations", "usage_records",
     "commands", "claims", "review_issues", "analysis_contracts", "attempts",
     "plans", "time_entries", "time_entry_revisions", "key_claims", "claim_checks",
-    "coverage_checks", "revision_issues", "issue_checks", "research_memory",
+    "semantic_prechecks", "coverage_checks", "revision_issues", "issue_checks", "research_memory",
 )
 JSON_COLUMNS = {"metadata", "dependencies", "steps", "options", "answer", "data", "result"}
 ACTIVE_STATES = {"queued", "running", "stopping", "stop_unconfirmed"}
@@ -238,7 +238,7 @@ def restore_archive(data: bytes, wf: Any) -> dict:
     # Reject dangling typed relationships before writing files or database rows.
     for table, rows in rows_by_table.items():
         for row in rows:
-            for field in {"source_id", "run_id", "operation_id", "entry_id"}:
+            for field in {"source_id", "run_id", "operation_id", "entry_id", "claim_id", "artifact_id"}:
                 if row.get(field) and row[field] not in mapping:
                     raise ValueError("备份存在缺失的记录关系")
             if table == "artifacts":

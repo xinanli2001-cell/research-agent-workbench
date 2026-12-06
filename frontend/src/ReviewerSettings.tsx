@@ -15,6 +15,11 @@ type Draft = {
   reviewer_output_price_per_million: number | null
   experiment_audit_enabled: boolean
   result_claim_gate_enabled: boolean
+  novelty_check_enabled: boolean
+  manuscript_audit_enabled: boolean
+  kill_argument_enabled: boolean
+  max_review_rounds: number
+  oa_fulltext_enabled: boolean
 }
 
 const modeLabels: Record<string, string> = { cross_family: '跨模型家族', same_family: '同一模型家族', unverified_family: '家族未核实', same_model_fallback: '未配置，退回执行模型' }
@@ -29,6 +34,9 @@ function toDraft(settings: Settings): Draft {
     reviewer_model: text('reviewer_model'), reviewer_reasoning_effort: text('reviewer_reasoning_effort', 'high'),
     reviewer_input_price_per_million: num('reviewer_input_price_per_million'), reviewer_output_price_per_million: num('reviewer_output_price_per_million'),
     experiment_audit_enabled: value.experiment_audit_enabled !== false, result_claim_gate_enabled: value.result_claim_gate_enabled !== false,
+    novelty_check_enabled: value.novelty_check_enabled !== false, manuscript_audit_enabled: value.manuscript_audit_enabled !== false,
+    kill_argument_enabled: value.kill_argument_enabled !== false, max_review_rounds: Math.min(3, Math.max(1, Number(value.max_review_rounds || 2))),
+    oa_fulltext_enabled: value.oa_fulltext_enabled !== false,
   }
 }
 
@@ -76,8 +84,13 @@ export function ReviewerSettings({ settings, providers, capabilities, onSaved, s
       <label className="sv-field"><span>协议</span><select value={draft.reviewer_api_protocol} onChange={event => update('reviewer_api_protocol', event.target.value)}>{[['auto', '自动'], ['responses', 'Responses'], ['chat_completions', 'Chat Completions'], ['anthropic', 'Claude Messages'], ['gemini', 'Gemini']].map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
       <label className="sv-field"><span>输入价格（USD / 百万 token）</span><input type="number" min="0" step="0.0001" value={draft.reviewer_input_price_per_million ?? ''} onChange={event => update('reviewer_input_price_per_million', event.target.value === '' ? null : Number(event.target.value))} placeholder="强制预算模式必填" /></label>
       <label className="sv-field"><span>输出价格（USD / 百万 token）</span><input type="number" min="0" step="0.0001" value={draft.reviewer_output_price_per_million ?? ''} onChange={event => update('reviewer_output_price_per_million', event.target.value === '' ? null : Number(event.target.value))} placeholder="强制预算模式必填" /></label>
-      <label className="sv-toggle"><input type="checkbox" checked={draft.experiment_audit_enabled} onChange={event => update('experiment_audit_enabled', event.target.checked)} /><span><strong>实验完整性审计</strong><small>代码运行成功后检查硬编码结果、死代码、未声明的数据处理等，每次运行约 1 次审查调用。</small></span></label>
-      <label className="sv-toggle"><input type="checkbox" checked={draft.result_claim_gate_enabled} onChange={event => update('result_claim_gate_enabled', event.target.checked)} /><span><strong>结果-主张判定</strong><small>S5 前逐个假设判定 yes / partial / no，写稿措辞不得超过判定。</small></span></label>
+      <label className="sv-toggle"><input type="checkbox" checked={draft.experiment_audit_enabled} onChange={event => update('experiment_audit_enabled', event.target.checked)} /><span><strong>实验完整性审计（S4）</strong><small>代码运行成功后检查硬编码结果、死代码、未声明的数据处理等。</small></span></label>
+      <label className="sv-toggle"><input type="checkbox" checked={draft.result_claim_gate_enabled} onChange={event => update('result_claim_gate_enabled', event.target.checked)} /><span><strong>结果-主张判定（S5）</strong><small>S5 前逐个假设判定 yes / partial / no，写稿措辞不得超过判定。</small></span></label>
+      <label className="sv-toggle"><input type="checkbox" checked={draft.novelty_check_enabled} onChange={event => update('novelty_check_enabled', event.target.checked)} /><span><strong>文献查新检查（S2）</strong><small>检索后对照已入库文献检查重合点与边际贡献，约束后续首创性宣称。</small></span></label>
+      <label className="sv-toggle"><input type="checkbox" checked={draft.manuscript_audit_enabled} onChange={event => update('manuscript_audit_enabled', event.target.checked)} /><span><strong>零上下文稿件审计（S7）</strong><small>剥离研究意图与作者记忆，以冷读视角检查占位符、方法自洽与局限披露。</small></span></label>
+      <label className="sv-toggle"><input type="checkbox" checked={draft.kill_argument_enabled} onChange={event => update('kill_argument_enabled', event.target.checked)} /><span><strong>致命反驳检查（S7）</strong><small>站在最严审稿人视角构造拒稿反驳，区分需补实验的硬伤与可改写问题。</small></span></label>
+      <label className="sv-toggle"><input type="checkbox" checked={draft.oa_fulltext_enabled} onChange={event => update('oa_fulltext_enabled', event.target.checked)} /><span><strong>开放获取全文自动拉取（S2）</strong><small>文献检索后自动从 HTTPS 开放获取链接安全拉取 PDF 并解析为全文来源。</small></span></label>
+      <label className="sv-field"><span>自动审稿—返修轮数上限</span><select value={draft.max_review_rounds} onChange={event => update('max_review_rounds', Number(event.target.value))}><option value={1}>1 轮（仅审稿，不自动改稿）</option><option value={2}>2 轮（默认：最多自动返修 1 次并复审）</option><option value={3}>3 轮（最多自动返修 2 次并复审）</option></select></label>
     </div>
     {draft.reviewer_enabled && !canSave && <div className="sv-warning"><CircleAlert size={15} />启用独立审查需要填写模型名称、API 基址并保存密钥。</div>}
     <div className="sv-disclosure-actions"><button className="primary-btn" type="button" disabled={busy !== '' || !canSave} onClick={() => void save()}>{busy === 'save' ? <LoaderCircle size={14} className="spin" /> : <Check size={14} />}保存审查设置</button><button className="danger-btn" type="button" disabled={busy !== '' || !hasKey} onClick={() => void clearKey()}>{busy === 'clear' ? <LoaderCircle size={14} className="spin" /> : <X size={14} />}清除审查密钥</button></div>

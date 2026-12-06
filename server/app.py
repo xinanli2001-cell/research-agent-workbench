@@ -15,7 +15,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from .db import Database, dumps, loads, utcnow
-from .models import ArtifactDecision, EvidenceCreate, InboxAnswer, ManuscriptCreate, ProjectCreate, ProjectPatch, RunCommand, RunCreate, SearchCreate, SettingsPatch, TextSourceCreate
+from .models import ArtifactDecision, EvidenceCreate, InboxAnswer, ManuscriptCreate, OAFetchBatch, OperationReconcile, ProjectCreate, ProjectPatch, RunCommand, RunCreate, SearchCreate, SettingsPatch, TextSourceCreate
 from .security import Security
 from .workflow import Workflow
 from .usage import DEFAULT_SETTINGS, effective_budget_mode, usage_report
@@ -124,6 +124,18 @@ def create_app(data_dir: Path | str | None = None) -> FastAPI:
     def search(project_id: str, payload: SearchCreate):
         return wf.search(project_id, payload.query, payload.limit, payload.providers)
 
+    @app.post("/api/projects/{project_id}/sources/fetch-oa", dependencies=[Depends(write_guard)])
+    def fetch_project_oa(project_id: str, payload: OAFetchBatch | None = None):
+        return wf.fetch_project_open_access(project_id, payload.limit if payload else 5)
+
+    @app.post("/api/projects/{project_id}/sources/{source_id}/fetch-oa", dependencies=[Depends(write_guard)])
+    def fetch_source_oa(project_id: str, source_id: str):
+        return wf.upgrade_source_open_access(project_id, source_id)
+
+    @app.get("/api/projects/{project_id}/dag")
+    def project_dag(project_id: str, preview_change: str | None = None):
+        return wf.project_dag(project_id, preview_change)
+
     @app.post("/api/projects/{project_id}/evidence", dependencies=[Depends(write_guard)])
     def evidence(project_id: str, payload: EvidenceCreate):
         return wf.add_evidence(project_id, **payload.model_dump())
@@ -204,6 +216,14 @@ def create_app(data_dir: Path | str | None = None) -> FastAPI:
         if project_id is not None:
             wf.require_project(project_id)
         return usage_report(db, project_id, root)
+
+    @app.get("/api/operations/reconciliation")
+    def list_reconciliation(project_id: str | None = None):
+        return {"operations": wf.reconcilable_operations(project_id)}
+
+    @app.post("/api/operations/{operation_id}/reconcile", dependencies=[Depends(write_guard)])
+    def reconcile_operation(operation_id: str, payload: OperationReconcile):
+        return wf.reconcile_operation(operation_id, **payload.model_dump())
 
     @app.get("/api/providers")
     def providers():

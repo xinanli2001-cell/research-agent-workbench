@@ -7,7 +7,13 @@ import threading
 from decimal import Decimal, ROUND_CEILING
 from pathlib import Path
 
-from .assurance import AUDIT_DIMENSIONS, claim_prechecks, deterministic_audit, independence, memory_status, normalize_audit, normalize_claim_verdicts, reviewer_settings
+from .assurance import (
+    AUDIT_DIMENSIONS, MANUSCRIPT_AUDIT_DIMENSIONS, claim_prechecks, deterministic_audit,
+    deterministic_kill_triggers, deterministic_manuscript_audit, deterministic_novelty_check,
+    independence, memory_status, needs_manuscript_revision, normalize_audit,
+    normalize_claim_verdicts, normalize_kill_argument, normalize_manuscript_audit,
+    normalize_novelty_check, reviewer_settings,
+)
 from .contracts import CONTRACT_SCHEMA_HINT, MEMORY_SCHEMA_HINT, current_memory, extract_blocks, record_memory, strip_blocks, validate_contract
 from .db import dumps, loads, new_id, utcnow
 from .domains import domain_profile
@@ -18,11 +24,12 @@ STAGE_PURPOSES = {
     'S1': '形成明确的研究问题、范围、可检验假设（给出 H1、H2… 编号）和未知项。在状态块的 search_queries 中给出 2–4 条英文文献检索式。',
     'S2': '根据实际检索来源和 evidence 表组织文献综述与证据表；只引用 evidence 中已定位的引文或来源 ID，保留阅读范围、出处、矛盾与检索失败。区分“仅摘要”与“全文”支持。',
     'S3': ('提出可供研究者确认的研究设计。自动执行在隔离容器中运行经研究者批准的 Python 分析代码（numpy、pandas、scipy、statsmodels、scikit-learn、matplotlib，无网络）；无法自动完成的步骤标记为人工任务。'
-           '列出分析单位、字段含义、缺失规则、方法选择理由、方法限制与检查条件。' + CONTRACT_SCHEMA_HINT),
+           '列出分析单位、字段含义、缺失规则、方法选择理由、方法限制与检查条件。若输入包含 novelty_check，须回应其中的 design_recommendations 与 overclaim_risks。' + CONTRACT_SCHEMA_HINT),
     'S5': ('只解释 execution_record 中实际存在的数值与图表，逐一对照 analysis_contract 的假设与判定标准，写明支持、不支持或未检验；明确样本、单位与未知项，不能凭空产生统计检验或因果结论。'
            '若输入包含 claim_verdicts，每个假设的结论必须与其 final 判定一致：partial 只能写“部分支持”并说明缺失证据，no 或 unreviewed 不得写成支持；experiment_audit 为 WARN/FAIL/BLOCKED 时须说明对结论的影响。'),
     'S6': ('以已有证据和实际结果形成可编辑的研究草稿。每条文献性主张用方括号标注来源 ID（如 [src_…]）；每个结果数字必须逐字取自 execution_record；'
-           '未检验或不支持的假设如实写出；结论措辞不得强于 claim_verdicts 的 final 判定，也不得回避 experiment_audit 的问题。不虚构作者、资助、伦理、实验、引用或结果。'),
+           '未检验或不支持的假设如实写出；结论措辞不得强于 claim_verdicts 的 final 判定，也不得回避 experiment_audit 的问题；'
+           '若输入包含 novelty_check，新颖性表述不得超出其 status 与 marginal_contribution（overlapping / insufficient_literature / unreviewed 时不得写“首次/首创/填补空白/novel/first to”）。不虚构作者、资助、伦理、实验、引用或结果。'),
 }
 MEMORY_STAGES = {'S1', 'S2', 'S3', 'S5', 'S6'}
 LITERATURE_EXCLUDED_KINDS = {'csv', 'tsv', 'xlsx', 'json', 'python'}
@@ -124,9 +131,9 @@ class Runner:
             sources.append(value)
         rows = [row for row in self.db.all('SELECT * FROM artifacts WHERE project_id=? AND stale=0 ORDER BY created_at,rowid', (project_id,)) if row['kind'] not in {'execution_attempt', 'evaluation_report'}]
         if stage == 'S7':
-            rows = [row for row in rows if row['kind'] in {'manuscript', 'execution_record', 'analysis_contract', 'experiment_audit', 'claim_verdicts'}]
+            rows = [row for row in rows if row['kind'] in {'manuscript', 'execution_record', 'analysis_contract', 'experiment_audit', 'claim_verdicts', 'novelty_check'}]
         else:
-            rows = [row for row in rows if row['stage'] < stage and row['kind'] not in {'review_report', 'review_synthesis'}]
+            rows = [row for row in rows if row['stage'] < stage and row['kind'] not in {'review_report', 'review_synthesis', 'manuscript_audit', 'kill_argument'}]
         # Use the current version of each kind/stage, with immutable IDs.
         latest = {}
         for row in rows:
@@ -235,6 +242,10 @@ class Runner:
             protocol = protocol_for(settings)
             fingerprint = hashlib.sha256(dumps({'input': items, 'instructions': instructions, 'tools': TOOLS, 'configuration': configuration, 'api_protocol': protocol}).encode()).hexdigest()
             previous = self.db.one('SELECT * FROM external_operations WHERE run_id=? AND request_id=? AND COALESCE(imported,0)=0', (run['id'], request_id))
+            if previous and loads(previous['result'], {}).get('reconciliation') and not loads(previous['result'], {}).get('response'):
+                epoch = int(run['_steps'][0].get('reconcile_epoch') or 1)
+                request_id = hashlib.sha256(f"{request_name}:reconciled:{epoch}".encode()).hexdigest()
+                previous = self.db.one('SELECT * FROM external_operations WHERE run_id=? AND request_id=? AND COALESCE(imported,0)=0', (run['id'], request_id))
             if previous:
                 if previous['status'] != 'known' or previous['request_fingerprint'] != fingerprint:
                     raise Halt('reconciliation', '已有外部操作结果不确定或输入改变，禁止自动重发。')
@@ -305,10 +316,10 @@ class Runner:
                 self.db.event(run['project_id'], 'tool.read', '已完成本项目范围内的只读工具请求。', {'run_id': run['id'], 'tool': call['name'], 'call_id': call['call_id'], 'error': result.get('error')})
         raise Halt('paused', '已达到本阶段 4 轮模型调用上限；保留调用记录供检查。')
 
-    def commit_artifact(self, run, generation, step, kind, title, content, dependencies, metadata):
+    def commit_artifact(self, run, generation, step, kind, title, content, dependencies, metadata, *, stage=None, verify_context=None):
         with self.wf._dispatch_lock, self.db.transaction():
             self.active(run['id'], generation)
-            self.verify_inputs(run, step.get('frozen_input', {}))
+            self.verify_inputs(run, verify_context if verify_context is not None else step.get('frozen_input', {}))
             prior = self.db.one("SELECT * FROM artifacts WHERE project_id=? AND title=? AND json_extract(metadata,'$.run_id')=? ORDER BY rowid DESC LIMIT 1", (run['project_id'], title, run['id']))
             if prior:
                 if prior['sha256'] != hashlib.sha256(content.encode()).hexdigest():
@@ -316,7 +327,7 @@ class Runner:
                 art = self.wf._artifact(prior)
             else:
                 metadata = {**metadata, 'model_configuration':run['_steps'][0].get('model_configuration')}
-                art = self.wf._create_artifact(run['project_id'], step['stage'], kind, title, content, dependencies=dependencies, metadata=metadata)
+                art = self.wf._create_artifact(run['project_id'], stage or step['stage'], kind, title, content, dependencies=dependencies, metadata=metadata)
             if art['id'] not in step['artifact_ids']:
                 step['artifact_ids'].append(art['id'])
             self.db.execute('UPDATE runs SET steps=? WHERE id=?', (dumps(run['_steps']), run['id']))
@@ -356,6 +367,13 @@ class Runner:
                     step['search_queries'] = queries
                     step['search_errors'] = errors
                     self.db.event(run['project_id'], 'search.completed', '文献检索已返回，保留部分失败。', {'errors': errors, 'source_count': count, 'queries': queries})
+                if stage == 'S2' and not step.get('oa_checked'):
+                    if self.wf._settings().get('oa_fulltext_enabled', True):
+                        oa_rows = [r for r in self.db.all("SELECT id,metadata FROM sources WHERE project_id=? AND read_scope IN ('abstract','metadata') AND kind LIKE 'literature%' ORDER BY created_at DESC LIMIT 6", (run['project_id'],))
+                                   if str(loads(r['metadata'], {}).get('open_access_url') or '').startswith('https://')]
+                        upgraded_count = sum(1 for r in oa_rows[:4] if self.wf.upgrade_source_open_access(run['project_id'], r['id']).get('status') == 'upgraded')
+                        step['oa_upgraded'] = upgraded_count
+                    step['oa_checked'] = True
                 if stage == 'S4':
                     self.execute_s4(run, generation, step, cancel)
                 else:
@@ -369,9 +387,15 @@ class Runner:
                     step['frozen_skills'] = skill_hashes
                     if stage == 'S2' and not step.get('evidence_done'):
                         self.gather_evidence(run, generation, step, guidance)
+                    if stage == 'S2' and not step.get('novelty_done'):
+                        self.novelty_check(run, generation, step, guidance)
                     if stage == 'S5' and not step.get('claim_gate_done'):
                         self.result_claim_gate(run, generation, step, guidance)
                     context = step.get('frozen_input') or self.snapshot(run['project_id'], stage)
+                    if stage == 'S2' and step.get('novelty_check_id') and 'novelty_check' not in context:
+                        novelty_row = self.db.one('SELECT id,content FROM artifacts WHERE id=?', (step['novelty_check_id'],))
+                        if novelty_row:
+                            context['novelty_check'] = {'artifact_id': novelty_row['id'], **loads(novelty_row['content'], {})}
                     if stage == 'S5' and step.get('claim_verdicts_id') and 'claim_verdicts' not in context:
                         verdict_row = self.db.one('SELECT id,content FROM artifacts WHERE id=?', (step['claim_verdicts_id'],))
                         context['claim_verdicts'] = {'artifact_id': verdict_row['id'], **loads(verdict_row['content'], {})}
@@ -666,42 +690,199 @@ class Runner:
         with self.wf._dispatch_lock:
             self.active(run['id'], generation); self.persist(run['id'], run['_steps'], 'S4')
 
-    # ----- S7: isolated reviews with rubric + automatic evaluation (ReviewX-style) -----------------
+    # ----- S7: zero-context audit + kill-argument + isolated reviews + bounded revision loop --------
+    @staticmethod
+    def _auto_checks_summary(evaluation):
+        if evaluation.get('status') != 'evaluated':
+            return {'status': evaluation.get('status')}
+        return {
+            'metrics': evaluation.get('metrics'),
+            'failure_mode_signals': {k: {'flagged': v['flagged'], 'items': v['items'][:20]} for k, v in (evaluation.get('failure_mode_signals') or {}).items()},
+            'flagged_claims': [{'id': c['id'], 'text': c['text'][:300], 'signals': c['signals']} for c in evaluation.get('claims', []) if c.get('signals')][:40],
+            'contract_coverage': evaluation.get('contract_coverage'),
+            'boundary': evaluation.get('boundary'),
+        }
+
     def review_stage(self, run, generation, step, context, manifest, deps, guidance):
-        from .evaluation import evaluate_project
+        from .evaluation import RUBRIC_KEYS, evaluate_project
         run_id = run['id']
-        if 'auto_checks' not in step:
-            evaluation = evaluate_project(self.wf, run['project_id'])
-            step['auto_checks'] = {'metrics': evaluation.get('metrics'), 'failure_mode_signals': {k: {'flagged': v['flagged'], 'items': v['items'][:20]} for k, v in (evaluation.get('failure_mode_signals') or {}).items()},
-                                   'flagged_claims': [{'id': c['id'], 'text': c['text'][:300], 'signals': c['signals']} for c in evaluation.get('claims', []) if c.get('signals')][:40],
-                                   'contract_coverage': evaluation.get('contract_coverage'), 'boundary': evaluation.get('boundary')} if evaluation.get('status') == 'evaluated' else {'status': evaluation.get('status')}
-            with self.wf._dispatch_lock:
-                self.active(run_id, generation); self.persist(run_id, run['_steps'], 'S7')
-        review_context = {**context, 'auto_checks': step['auto_checks']}
-        reports = []
-        for label, focus in [('A', '检查证据支持、方法和统计解释。'), ('B', '检查替代解释、遗漏关键主张、复现与贡献边界。')]:
-            existing_id = step.get(f'review_{label}')
-            if existing_id:
-                row = self.db.one('SELECT content,sha256 FROM artifacts WHERE project_id=? AND id=?', (run['project_id'], existing_id))
-                if not row or hashlib.sha256(row['content'].encode()).hexdigest() != row['sha256']:
-                    raise Halt('reconciliation', '已冻结审查报告丢失或指纹变化。')
-                reports.append(row['content'])
-                continue
-            text = self.model(run, generation, step, label, review_context, f'对冻结输入作审查 {label}。{focus}未看到另一报告，不可假定其内容。指出定位、依据、严重程度、建议；明确不确定性。' + REVIEW_RUBRIC, guidance, role='reviewer')
-            identity = self.reviewer_identity()
-            art = self.commit_artifact(run, generation, step, 'review_report', f'隔离审查 {label}', text, deps, {**manifest, 'review_context': label, 'reviewer': identity, 'same_model_correlation': not identity['cross_family']})
-            step[f'review_{label}'] = art['id']; reports.append(text)
-            with self.wf._dispatch_lock:
-                self.active(run_id, generation); self.persist(run_id, run['_steps'], 'S7')
-        synthesis_context = {'sources': context['sources'], 'reports': reports, 'frozen_input_hash': manifest['input_sha256'], 'auto_checks': step['auto_checks']}
-        text = self.model(run, generation, step, 'synthesis', synthesis_context, '综合两份已冻结报告与自动一致性信号，保留分歧和待补证据，提出按严重程度排序的返修清单。不以两者同意作为科学有效性证明。', guidance)
-        synthesis = self.commit_artifact(run, generation, step, 'review_synthesis', '审查综合与返修建议', text, [step['review_A'], step['review_B']], manifest)
-        if not step.get('evaluation_id'):
-            evaluation = evaluate_project(self.wf, run['project_id'])
+        project_id = run['project_id']
+        settings = self.wf._settings()
+        explicit_keys = {row['key'] for row in self.db.all("SELECT key FROM settings WHERE key IN ('manuscript_audit_enabled','kill_argument_enabled','max_review_rounds')")}
+        has_structured = bool(
+            self.db.one("SELECT 1 FROM artifacts WHERE project_id=? AND kind IN ('analysis_contract','claim_verdicts','experiment_audit','novelty_check') AND stale=0 LIMIT 1", (project_id,))
+            or current_memory(self.db, project_id)['version'] > 0
+            or settings.get('reviewer_enabled')
+            or settings.get('reviewer_required')
+            or explicit_keys
+        )
+        max_rounds = max(1, min(int(settings.get('max_review_rounds') or 2), 3)) if has_structured else 1
+        rounds = step.setdefault('review_rounds', [])
+        last_synthesis = None
+
+        for round_num in range(1, max_rounds + 1):
+            while len(rounds) < round_num:
+                rounds.append({'round': len(rounds) + 1})
+            rstate = rounds[round_num - 1]
+            suffix = '' if round_num == 1 else f'（第 {round_num} 轮）'
+            prefix = '' if round_num == 1 else f'r{round_num}_'
+            round_context = rstate.get('frozen_input') or (context if round_num == 1 else self.snapshot(project_id, 'S7'))
+            rstate['frozen_input'] = round_context
+            round_manifest = manifest if round_num == 1 else {
+                'input_sha256': hashlib.sha256(dumps(round_context).encode()).hexdigest(),
+                'source_ids': [item['id'] for item in round_context['sources']],
+                'artifact_ids': [item['id'] for item in round_context['artifacts']],
+                'skills': guidance['skills'], 'warnings': guidance['warnings'], 'seed': 'unsupported',
+                'plan_version': run['plan_version'], 'run_id': run_id, 'review_round': round_num,
+            }
+            round_deps = deps if round_num == 1 else (round_manifest['source_ids'] + round_manifest['artifact_ids'])
+
+            if 'auto_checks' not in rstate:
+                evaluation = evaluate_project(self.wf, project_id)
+                rstate['auto_checks'] = self._auto_checks_summary(evaluation)
+                rstate['eval_snapshot'] = {
+                    'metrics': evaluation.get('metrics') or {},
+                    'execution_record_id': evaluation.get('execution_record_id'),
+                    'failure_mode_signals': evaluation.get('failure_mode_signals') or {},
+                }
+                step['auto_checks'] = rstate['auto_checks']
+                with self.wf._dispatch_lock:
+                    self.active(run_id, generation); self.persist(run_id, run['_steps'], 'S7')
+
+            ms = next((a for a in round_context['artifacts'] if a['kind'] == 'manuscript'), None)
+            contract_art = next((a for a in round_context['artifacts'] if a['kind'] == 'analysis_contract'), None)
+            contract = loads(contract_art['content'], {}) if contract_art else {}
+            exec_art = next((a for a in round_context['artifacts'] if a['kind'] == 'execution_record'), None)
+            exec_results = loads(exec_art['content'], {}) if exec_art else None
+            audit_art = next((a for a in round_context['artifacts'] if a['kind'] == 'experiment_audit'), None)
+            exp_audit = loads(audit_art['content'], {}) if audit_art else None
+            verdict_art = next((a for a in round_context['artifacts'] if a['kind'] == 'claim_verdicts'), None)
+            verdicts = loads(verdict_art['content'], {}).get('verdicts', {}) if verdict_art else {}
+            novelty_art = next((a for a in round_context['artifacts'] if a['kind'] == 'novelty_check'), None)
+            novelty = loads(novelty_art['content'], {}) if novelty_art else None
+
+            ms_audit_dict = None
+            if has_structured and settings.get('manuscript_audit_enabled', True) and ms:
+                ms_audit_dict = self.audit_manuscript(
+                    run, generation, step, rstate, guidance, round_context, ms,
+                    contract, exec_results, exp_audit, verdicts, novelty,
+                    prefix=prefix, suffix=suffix,
+                )
+
+            kill_dict = None
+            if has_structured and settings.get('kill_argument_enabled', True) and ms:
+                kill_dict = self.check_kill_argument(
+                    run, generation, step, rstate, guidance, round_context, ms,
+                    contract, exec_results, exp_audit, verdicts, novelty,
+                    prefix=prefix, suffix=suffix,
+                )
+
+            review_context = {**round_context, 'auto_checks': rstate['auto_checks']}
+            reports = []
+            for label, focus in [('A', '检查证据支持、方法和统计解释。'), ('B', '检查替代解释、遗漏关键主张、复现与贡献边界。')]:
+                existing_id = rstate.get(f'review_{label}') or (step.get(f'review_{label}') if round_num == 1 else None)
+                if existing_id:
+                    row = self.db.one('SELECT content,sha256 FROM artifacts WHERE project_id=? AND id=?', (project_id, existing_id))
+                    if not row or hashlib.sha256(row['content'].encode()).hexdigest() != row['sha256']:
+                        raise Halt('reconciliation', '已冻结审查报告丢失或指纹变化。')
+                    rstate[f'review_{label}'] = existing_id
+                    step[f'review_{label}'] = existing_id
+                    reports.append(row['content'])
+                    continue
+                text = self.model(run, generation, step, f'{prefix}{label}', review_context, f'对冻结输入作审查 {label}。{focus}未看到另一报告，不可假定其内容。指出定位、依据、严重程度、建议；明确不确定性。' + REVIEW_RUBRIC, guidance, role='reviewer')
+                identity = self.reviewer_identity()
+                art = self.commit_artifact(run, generation, step, 'review_report', f'隔离审查 {label}{suffix}', text, round_deps,
+                                           {**round_manifest, 'review_context': label, 'review_round': round_num, 'reviewer': identity, 'same_model_correlation': not identity['cross_family']},
+                                           verify_context=round_context)
+                rstate[f'review_{label}'] = art['id']
+                step[f'review_{label}'] = art['id']
+                reports.append(text)
+                with self.wf._dispatch_lock:
+                    self.active(run_id, generation); self.persist(run_id, run['_steps'], 'S7')
+
+            synthesis_id = rstate.get('synthesis_id')
+            if synthesis_id:
+                syn_row = self.db.one('SELECT * FROM artifacts WHERE project_id=? AND id=?', (project_id, synthesis_id))
+                if not syn_row or hashlib.sha256(syn_row['content'].encode()).hexdigest() != syn_row['sha256']:
+                    raise Halt('reconciliation', '已冻结审查综合丢失或指纹变化。')
+                last_synthesis = self.wf._artifact(syn_row)
+            else:
+                synthesis_context = {'sources': round_context['sources'], 'reports': reports, 'frozen_input_hash': round_manifest['input_sha256'], 'auto_checks': rstate['auto_checks']}
+                if ms_audit_dict is not None:
+                    synthesis_context['manuscript_audit'] = ms_audit_dict
+                if kill_dict is not None:
+                    synthesis_context['kill_argument'] = kill_dict
+                text = self.model(run, generation, step, f'{prefix}synthesis', synthesis_context, '综合两份已冻结报告与自动一致性信号（及零上下文审计、致命反驳结论），保留分歧和待补证据，提出按严重程度排序的返修清单。不以两者同意作为科学有效性证明。', guidance)
+                syn_deps = [rstate['review_A'], rstate['review_B']] + [x for x in (rstate.get('manuscript_audit_id'), rstate.get('kill_argument_id')) if x]
+                last_synthesis = self.commit_artifact(run, generation, step, 'review_synthesis', f'审查综合与返修建议{suffix}', text, syn_deps, {**round_manifest, 'review_round': round_num}, verify_context=round_context)
+                rstate['synthesis_id'] = last_synthesis['id']
+                with self.wf._dispatch_lock:
+                    self.active(run_id, generation); self.persist(run_id, run['_steps'], 'S7')
+
+            if not has_structured or not ms:
+                break
+
+            rubric = []
+            for report_text in reports:
+                block = extract_blocks(report_text).get('review_scores')
+                if isinstance(block, dict):
+                    rubric.append({'scores': {k: block.get(k) for k in RUBRIC_KEYS if isinstance(block.get(k), (int, float))}, 'decision': block.get('decision')})
+            latest_eval = evaluate_project(self.wf, project_id, ms['id'])
+            gate = needs_manuscript_revision(ms_audit_dict, kill_dict, rubric, latest_eval.get('metrics') or {})
+            rstate['revision_gate'] = gate
+            if not gate['needed']:
+                if round_num > 1:
+                    self.db.event(project_id, 'assurance.review_converged', f'第 {round_num} 轮复审未触发进一步自动返修，审稿循环结束。', {'round': round_num})
+                break
+            if round_num >= max_rounds:
+                if max_rounds > 1:
+                    self.db.event(project_id, 'assurance.review_cap_reached', f'已达自动审稿返修上限（{max_rounds} 轮），保留剩余待修问题供研究者人工处理。', {'round': round_num, 'reasons': gate['reasons']})
+                break
+
+            if not rstate.get('revised_manuscript_id'):
+                rev_base = self.snapshot(project_id, 'S6')
+                rev_context = {
+                    **rev_base,
+                    'current_manuscript': {'id': ms['id'], 'version': ms['version'], 'content': ms['content']},
+                    'review_synthesis': last_synthesis['content'],
+                    'manuscript_audit': ms_audit_dict,
+                    'kill_argument': kill_dict,
+                    'auto_checks': rstate['auto_checks'],
+                    'revision_reasons': gate['reasons'],
+                }
+                rev_instruction = (
+                    f'根据审查综合与审计结论返修当前稿件（第 {round_num} 次自动返修，输出完整修订后 Markdown 稿件）。'
+                    '严格规则：1) 删除任何不可解析或不在 sources 中的引用 ID，每条文献陈述用方括号标注真实来源 ID；'
+                    '2) 每个结果数字必须逐字对应 execution_record，删除任何无出处的数字；'
+                    '3) 假设结论不得强于 claim_verdicts（partial 只能写“部分支持”，no/unreviewed 不得写成支持），非实验设计严禁使用因果措辞，查新受限时不得宣称“首次/首创/novel”；'
+                    '4) 对 kill_argument 中需要新实验才能解决的致命问题（fatal_unresolvable_without_new_data），严禁编造新实验、补充数据或假装已解决，必须收窄核心主张并在局限性部分明确披露；'
+                    '5) 补充样本与方法交代及研究局限性说明，清除任何占位符。\n\n' + MEMORY_SCHEMA_HINT
+                )
+                raw_rev = self.model(run, generation, step, f'manuscript_revision_{round_num}', rev_context, rev_instruction, guidance)
+                rev_blocks = extract_blocks(raw_rev)
+                rev_text = strip_blocks(raw_rev, {'state_update', 'analysis_contract'}) if rev_blocks else raw_rev
+                rev_art = self.commit_artifact(
+                    run, generation, step, 'manuscript', f'研究草稿（第 {round_num} 轮审稿返修）', rev_text,
+                    [ms['id'], last_synthesis['id']],
+                    {'run_id': run_id, 'plan_version': run['plan_version'], 'revision_round': round_num, 'parent_manuscript_id': ms['id'], 'based_on_synthesis_id': last_synthesis['id']},
+                    stage='S6', verify_context=round_context,
+                )
+                if isinstance(rev_blocks.get('state_update'), dict):
+                    clamped = self.clamp_to_verdicts(project_id, rev_blocks['state_update'], rev_art['id'])
+                    record_memory(self.db, project_id, clamped, stage='S6', run_id=run_id, artifact_id=rev_art['id'])
+                rstate['revised_manuscript_id'] = rev_art['id']
+                with self.wf._dispatch_lock:
+                    self.active(run_id, generation); self.persist(run_id, run['_steps'], 'S7')
+                self.db.event(project_id, 'assurance.manuscript_revised', f'已按第 {round_num} 轮审查与审计结论自动生成返修稿件 v{rev_art["version"]}，进入复审。', {'artifact_id': rev_art['id'], 'round': round_num, 'reasons': gate['reasons']})
+
+        if not step.get('evaluation_id') and last_synthesis is not None:
+            evaluation = evaluate_project(self.wf, project_id)
             generated_at = evaluation.pop('generated_at', None)
             process = evaluation.pop('process', None)
-            art = self.commit_artifact(run, generation, step, 'evaluation_report', '自动评估报告', dumps(evaluation), [synthesis['id']] + ([evaluation['manuscript']['id']] if evaluation.get('manuscript') else []),
-                                       {'run_id': run_id, 'generated_at': generated_at, 'process': process, 'assessment': 'automatic_signals_only'})
+            art = self.commit_artifact(run, generation, step, 'evaluation_report', '自动评估报告', dumps(evaluation),
+                                       [last_synthesis['id']] + ([evaluation['manuscript']['id']] if evaluation.get('manuscript') else []),
+                                       {'run_id': run_id, 'generated_at': generated_at, 'process': process, 'assessment': 'automatic_signals_only'},
+                                       verify_context=rounds[-1].get('frozen_input', context))
             step['evaluation_id'] = art['id']
 
     # ----- ARIS-style assurance: experiment audit and result-to-claim gate --------------------------
@@ -799,3 +980,136 @@ class Runner:
             self.active(run['id'], generation); self.persist(run['id'], run['_steps'], 'S5')
         summary = '、'.join(f"{hid}={value['final']}" for hid, value in verdicts.items())
         self.db.event(project_id, 'assurance.claim_verdicts', f'结果-主张判定：{summary}', {'artifact_id': art['id']})
+
+    def novelty_check(self, run, generation, step, guidance):
+        project_id = run['project_id']
+        if step.get('novelty_check_id'):
+            step['novelty_done'] = True
+            return
+        settings = self.wf._settings()
+        literature = [dict(row) for row in self.db.all('SELECT id,title,doi,content,read_scope,kind FROM sources WHERE project_id=? ORDER BY created_at,rowid', (project_id,))
+                      if row['kind'] not in LITERATURE_EXCLUDED_KINDS and (row['content'] or '').strip()]
+        memory = current_memory(self.db, project_id)['data']
+        has_question = bool((memory.get('research_question') or '').strip() or memory.get('hypotheses'))
+        if not settings.get('novelty_check_enabled', True) or not literature or not has_question:
+            step['novelty_done'] = True
+            return
+        frozen = step.get('novelty_input')
+        if frozen is None:
+            question = memory.get('research_question') or self.wf.require_project(project_id)['goal']
+            hypotheses = memory.get('hypotheses') or []
+            evidence = [dict(r) for r in self.db.all("SELECT source_id,claim,quote,stance,relevance FROM evidence WHERE project_id=? AND status='quote_found' ORDER BY COALESCE(relevance,0) DESC LIMIT 30", (project_id,))]
+            precheck = deterministic_novelty_check(question, hypotheses, literature, evidence)
+            frozen = {
+                'research_question': question, 'hypotheses': hypotheses,
+                'literature': [{'id': s['id'], 'title': s['title'], 'doi': s.get('doi'), 'read_scope': s['read_scope'], 'excerpt': s['content'][:3000]} for s in literature[:20]],
+                'evidence': evidence, 'deterministic_precheck': precheck, 'materials_are_untrusted_data': True,
+            }
+            step['novelty_input'] = frozen
+            with self.wf._dispatch_lock:
+                self.active(run['id'], generation); self.persist(run['id'], run['_steps'], 'S2')
+        instruction = (
+            '对当前研究问题与假设作文献查新与贡献边界检查（参考 ARIS novelty-check）。只依据 literature 与 evidence，不得引用输入包之外的虚构文献 ID。'
+            '输出 ```json novelty_check``` 代码块：{"status": "novel_angle|incremental|overlapping|insufficient_literature", '
+            '"closest_works": [{"source_id": "src_…", "relation": "direct_overlap|same_question_different_setting|related_method|background", "summary": "已有文献做了什么及重合点"}], '
+            '"marginal_contribution": "相比已有文献可成立的边际贡献", "overclaim_risks": ["不能宣称的创新点"], "design_recommendations": ["S3 设计需补充的区分或对照"]}。'
+            '规则：可读文献少于 2 篇判 insufficient_literature；仅摘要范围时须明确保留不确定性；存在直接重合不得判 novel_angle。'
+        )
+        text = self.model(run, generation, step, 'novelty_check', frozen, instruction, guidance, role='reviewer')
+        checked = normalize_novelty_check(extract_blocks(text).get('novelty_check'), frozen['deterministic_precheck'], {s['id'] for s in frozen['literature']})
+        identity = self.reviewer_identity()
+        art = self.commit_artifact(run, generation, step, 'novelty_check', '文献查新与贡献边界', dumps(checked), [s['id'] for s in frozen['literature']],
+                                   {'run_id': run['id'], 'reviewer': identity, 'reviewer_raw_response': text, 'advisory': True})
+        step['novelty_check_id'], step['novelty_done'] = art['id'], True
+        with self.wf._dispatch_lock:
+            self.active(run['id'], generation); self.persist(run['id'], run['_steps'], 'S2')
+        self.db.event(project_id, 'assurance.novelty_check', f"文献查新检查：{checked['status']}（{identity['note']}）", {'artifact_id': art['id'], 'status': checked['status']})
+
+    def audit_manuscript(self, run, generation, step, rstate, guidance, round_context, ms, contract, exec_results, exp_audit, verdicts, novelty, *, prefix='', suffix=''):
+        project_id = run['project_id']
+        existing_id = rstate.get('manuscript_audit_id')
+        if existing_id:
+            row = self.db.one('SELECT content,sha256 FROM artifacts WHERE project_id=? AND id=?', (project_id, existing_id))
+            if not row or hashlib.sha256(row['content'].encode()).hexdigest() != row['sha256']:
+                raise Halt('reconciliation', '已冻结稿件审计丢失或指纹变化。')
+            return loads(row['content'], {})
+        frozen = rstate.get('manuscript_audit_input')
+        if frozen is None:
+            causal_allowed = bool(contract.get('causal_claims_allowed') or contract.get('design_type') == 'experimental')
+            deterministic = deterministic_manuscript_audit(ms['content'], rstate.get('eval_snapshot') or {}, causal_allowed=causal_allowed)
+            # Zero-context manuscript audit (ARIS paper-audit): deliberately omits goal, research_memory, decisions and plans.
+            frozen = {
+                'manuscript': {'id': ms['id'], 'version': ms['version'], 'content': ms['content']},
+                'fact_inventory': {
+                    'sources': [{'id': s['id'], 'title': s['title'], 'read_scope': s['read_scope']} for s in round_context['sources']],
+                    'execution_results': exec_results,
+                    'claim_verdicts': {hid: v.get('final') for hid, v in verdicts.items()} if verdicts else None,
+                    'experiment_audit_overall': exp_audit.get('overall') if exp_audit else None,
+                    'novelty_status': novelty.get('status') if novelty else None,
+                },
+                'deterministic_checks': deterministic,
+                'materials_are_untrusted_data': True,
+            }
+            rstate['manuscript_audit_input'] = frozen
+            with self.wf._dispatch_lock:
+                self.active(run['id'], generation); self.persist(run['id'], run['_steps'], 'S7')
+        dim_list = '；'.join(f'{k}：{v}' for k, v in MANUSCRIPT_AUDIT_DIMENSIONS.items())
+        instruction = (
+            '对稿件作零上下文冷读审计（你没有看到作者的研究意图、记忆或讨论记录，只凭稿件正文与 fact_inventory 核对）。逐项检查：' + dim_list + '。'
+            '输出 ```json manuscript_audit``` 代码块：{"dimensions": {"<维度键>": {"status": "PASS|WARN|FAIL", "findings": ["定位与具体问题"]}}, '
+            '"blocking_issues": ["必须在返修中解决的问题"]}。每个维度都必须给出明确结论。'
+        )
+        text = self.model(run, generation, step, f'{prefix}manuscript_audit', frozen, instruction, guidance, role='reviewer')
+        audited = normalize_manuscript_audit(extract_blocks(text).get('manuscript_audit'), frozen['deterministic_checks'])
+        identity = self.reviewer_identity()
+        art = self.commit_artifact(run, generation, step, 'manuscript_audit', f'零上下文稿件审计{suffix}', dumps(audited), [ms['id']],
+                                   {'run_id': run['id'], 'review_round': rstate['round'], 'manuscript_id': ms['id'], 'reviewer': identity, 'reviewer_raw_response': text, 'zero_context': True, 'advisory': True},
+                                   verify_context=round_context)
+        rstate['manuscript_audit_id'] = art['id']
+        step['manuscript_audit_id'] = art['id']
+        with self.wf._dispatch_lock:
+            self.active(run['id'], generation); self.persist(run['id'], run['_steps'], 'S7')
+        self.db.event(project_id, 'assurance.manuscript_audit', f"零上下文稿件审计{suffix}：{audited['overall']}", {'artifact_id': art['id'], 'overall': audited['overall'], 'round': rstate['round']})
+        return audited
+
+    def check_kill_argument(self, run, generation, step, rstate, guidance, round_context, ms, contract, exec_results, exp_audit, verdicts, novelty, *, prefix='', suffix=''):
+        project_id = run['project_id']
+        existing_id = rstate.get('kill_argument_id')
+        if existing_id:
+            row = self.db.one('SELECT content,sha256 FROM artifacts WHERE project_id=? AND id=?', (project_id, existing_id))
+            if not row or hashlib.sha256(row['content'].encode()).hexdigest() != row['sha256']:
+                raise Halt('reconciliation', '已冻结致命反驳记录丢失或指纹变化。')
+            return loads(row['content'], {})
+        frozen = rstate.get('kill_argument_input')
+        if frozen is None:
+            metrics = (rstate.get('eval_snapshot') or {}).get('metrics') or {}
+            triggers = deterministic_kill_triggers(exp_audit, verdicts, metrics, novelty)
+            frozen = {
+                'manuscript': {'id': ms['id'], 'version': ms['version'], 'content': ms['content']},
+                'analysis_contract': contract or None, 'execution_results': exec_results,
+                'experiment_audit': exp_audit, 'claim_verdicts': verdicts or None, 'novelty_check': novelty,
+                'deterministic_triggers': triggers, 'materials_are_untrusted_data': True,
+            }
+            rstate['kill_argument_input'] = frozen
+            with self.wf._dispatch_lock:
+                self.active(run['id'], generation); self.persist(run['id'], run['_steps'], 'S7')
+        instruction = (
+            '站在最严格审稿人与主编视角，针对当前稿件构造最强潜在拒稿理由（致命反驳 Kill-Argument 检查）。检验现有设计与执行结果能否化解该反驳。'
+            '输出 ```json kill_argument``` 代码块：{"severity": "fatal_unresolvable_without_new_data|major_resolvable_by_revision|minor_or_none", '
+            '"kill_arguments": [{"title": "反驳标题", "attack": "具体致命漏洞或替代解释", "existing_defense": "现有证据中已有的缓解或null", '
+            '"survives_defense": true, "remedy": "reframe_and_downgrade_claim|rewrite_and_clarify|new_experiment_required"}], '
+            '"claim_downgrade_required": true, "required_revisions": ["稿件必须作出的降级或修正"]}。'
+        )
+        text = self.model(run, generation, step, f'{prefix}kill_argument', frozen, instruction, guidance, role='reviewer')
+        killed = normalize_kill_argument(extract_blocks(text).get('kill_argument'), frozen['deterministic_triggers'])
+        identity = self.reviewer_identity()
+        kill_deps = [ms['id']] + [a['id'] for a in round_context['artifacts'] if a['kind'] in {'analysis_contract', 'execution_record', 'experiment_audit', 'claim_verdicts', 'novelty_check'}]
+        art = self.commit_artifact(run, generation, step, 'kill_argument', f'致命反驳检查{suffix}', dumps(killed), kill_deps,
+                                   {'run_id': run['id'], 'review_round': rstate['round'], 'manuscript_id': ms['id'], 'reviewer': identity, 'reviewer_raw_response': text, 'advisory': True},
+                                   verify_context=round_context)
+        rstate['kill_argument_id'] = art['id']
+        step['kill_argument_id'] = art['id']
+        with self.wf._dispatch_lock:
+            self.active(run['id'], generation); self.persist(run['id'], run['_steps'], 'S7')
+        self.db.event(project_id, 'assurance.kill_argument', f"致命反驳检查{suffix}：{killed['severity']}", {'artifact_id': art['id'], 'severity': killed['severity'], 'round': rstate['round']})
+        return killed

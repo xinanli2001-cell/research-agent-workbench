@@ -109,3 +109,73 @@ def test_complete_chain_is_still_user_attested(tmp_path):
     assert ledger["assessment"] == "human_attested"
     assert ledger["scientific_validity"] == "not_automatically_established"
     assert ledger["claims"][0]["checks"][0]["source"] == "user_attested"
+
+
+def test_extract_claims_and_issues_and_semantic_precheck_never_satisfies_export_gate(tmp_path, monkeypatch):
+    import json
+    from server.app import create_app
+    from server.integrations import llm
+
+    def fake_llm(settings, input_items, *, instructions="", tools=None, request_id=None):
+        assert "独立语义核验员" in instructions
+        return {
+            "id": request_id, "status": "completed",
+            "text": "```json semantic_support\n" + json.dumps({
+                "verdict": "entailed", "cross_lingual": True,
+                "quote_anchor": "Aerobic exercise improved sleep quality",
+                "rationale": "英文摘要与中文主张在方向上一致",
+            }, ensure_ascii=False) + "\n```",
+            "output": [], "tool_calls": [], "usage": {"input_tokens": 12, "output_tokens": 8}, "raw": {},
+        }
+
+    monkeypatch.setattr(llm, "responses_request", fake_llm)
+    app = create_app(tmp_path)
+    wf = app.state.workflow
+    with TestClient(app) as c:
+        token = c.get("/api/bootstrap").json()["csrf_token"]
+        c.headers.update({"X-CSRF-Token": token})
+        c.patch("/api/settings", json={"api_key": "k", "model": "gpt-test", "paid_calls_enabled": True, "budget_mode": "monitor"})
+        p = c.post("/api/projects", json={"title": "Sem", "goal": "g", "mode": "live"}).json()
+        pid = p["id"]
+        src = wf.add_text_source(pid, "English abstract", "Aerobic exercise improved sleep quality in older adults.", "literature", "abstract")
+        exec_art = wf._create_artifact(pid, "S4", "execution_record", "执行结果", json.dumps({"hypotheses": {"H1": {"statistic": 0.642}}}))
+        ms_text = f"# 结果\n\n已有研究表明有氧运动能够改善老年人睡眠质量 [{src['id']}]。\n\nH1 的相关系数结果表明统计量为 0.642，发现显著关联 [src_missing0000]。"
+        ms = wf.create_manuscript(pid, ms_text, "稿件", None)
+        wf._create_artifact(pid, "S7", "kill_argument", "致命反驳检查", json.dumps({
+            "severity": "major_resolvable_by_revision",
+            "kill_arguments": [{"title": "潜在混杂", "attack": "未控制年龄变量", "survives_defense": True, "remedy": "reframe_and_downgrade_claim"}],
+        }))
+
+        # 1. Extract literal candidate claims
+        extracted = c.post(f"/api/projects/{pid}/claims/extract", json={"artifact_id": ms["id"], "auto_register": True})
+        assert extracted.status_code == 200
+        reg_claims = extracted.json()["registered"]
+        assert len(reg_claims) == 2
+        assert src["id"] in json.loads(reg_claims[0]["dependencies"])
+        assert exec_art["id"] in json.loads(reg_claims[1]["dependencies"])
+        # Re-running skips duplicates
+        again = c.post(f"/api/projects/{pid}/claims/extract", json={"artifact_id": ms["id"], "auto_register": True}).json()
+        assert again["registered"] == [] and again["skipped_duplicates"] == 2
+
+        # 2. Run optional cross-lingual semantic precheck on abstract-backed claim
+        sem = c.post(f"/api/claims/{reg_claims[0]['id']}/semantic-check")
+        assert sem.status_code == 200
+        sem_body = sem.json()
+        assert sem_body["verdict"] == "entailed"
+        assert sem_body["effective_verdict"] == "limited_by_scope", "abstract-only source must cap semantic verdict"
+        assert sem_body["satisfies_export_gate"] is False
+        assert review_gate(wf, pid, ms["id"])[0] is False, "AI semantic precheck must NEVER satisfy human review gate"
+
+        # 3. Extract issues from kill_argument and evaluation signals
+        issues_res = c.post(f"/api/projects/{pid}/review-issues/extract", json={"artifact_id": ms["id"], "auto_register": True})
+        assert issues_res.status_code == 200
+        assert len(issues_res.json()["registered"]) >= 2
+        ledger = c.get(f"/api/projects/{pid}/review").json()
+        assert ledger["claims"][0]["latest_semantic_precheck"]["effective_verdict"] == "limited_by_scope"
+
+        # 4. Archive & restore preserves semantic_prechecks cleanly
+        zip_bytes = c.get(f"/api/projects/{pid}/export?format=zip").content
+        restored = c.post("/api/projects/restore", files={"file": ("sem.zip", zip_bytes, "application/zip")})
+        assert restored.status_code == 200
+        restored_ledger = c.get(f"/api/projects/{restored.json()['id']}/review").json()
+        assert restored_ledger["claims"][0]["latest_semantic_precheck"]["effective_verdict"] == "limited_by_scope"

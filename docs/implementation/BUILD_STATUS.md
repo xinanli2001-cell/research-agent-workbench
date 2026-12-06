@@ -106,3 +106,22 @@
 验证：`pytest` 119 passed；`benchmark.py --mock` 4/4（新增反例任务：硬编码结果被程序检查判为 FAIL）；`verify_local_workflow.py` passed；`npm run build` 通过；浏览器检查了临时数据目录中的审查设置与审计面板。
 
 未验证：真实的跨家族模型组合；模型家族识别只是基于字符串的启发式判断。
+
+## 2026-12-06 补齐 ARIS 二三期保证与有上限自动审稿返修循环
+
+完成 ARIS 第二、三优先级能力在本地调度器中的确定性 + 跨模型实现：
+
+- **S2 文献查新检查（`novelty_check`）**：结合可读文献数、全文占比与词汇重合度做前置核查，由审查模型判定新颖性边界并执行 fail-closed 下调，约束 S3 设计与 S6 首创性表述。
+- **S7 零上下文稿件审计（`manuscript_audit`）**：剥离 `goal`、`research_memory` 与讨论记录，只凭稿件正文与事实清单作 6 维冷读检查（占位符残留、内部一致性、方法自洽、局限披露、越界控制、结构完整性）。
+- **S7 致命反驳检查（`kill_argument`）**：构造最强拒稿反驳，区分需补实验的致命硬伤与可改写问题；当实验完整性审计未通过时程序强制升级为 `fatal_unresolvable_without_new_data` 并要求收窄核心主张。
+- **有上限的 S7→S6 自动审稿—返修循环**：新增 `max_review_rounds`（1–3 轮，默认 2 轮），触发返修条件时自动生成新版本 `manuscript`（保留完整版本与归档依赖，严禁编造新实验、新数字或新引用）并进入复审，收敛或触达上限后停止。同时修复了 `evaluation.py` 对观察性非因果局限声明（如“不能作因果推断”）的误报。
+- **前端与环境修复**：在「独立审查模型」设置与「研究状态 → 自动评估」面板补齐对应开关、轮数上限与展示；重新本地化因 iCloud Drive 驱逐为 dataless 的 `.venv` 与 `frontend/node_modules` 并完成生产构建。
+
+验证：隔离目录 `pytest` **128 passed**；`npm --prefix frontend run build` 通过；模拟沙箱下 `benchmark.py` 四项合成与反例任务 **4/4（1.0）**。当前本机 Docker Desktop 未启动，真实容器路径需启动 Docker 后运行。
+
+## 2026-12-06 补齐 OA 全文升级、台账辅助提取/语义预核验、精确 DAG 失效与账单核对
+
+- **开放获取（OA）PDF 全文自动与手动拉取**：扩展 arXiv、PubMed PMC、OpenAlex 与 Semantic Scholar 的 HTTPS OA PDF 解析与逐跳重定向 SSRF 防护（拦截非 HTTPS、内网/环回 IP、超大响应及非 PDF 付费墙页面），通过 `parse_document` 提取全文并升级 `read_scope`（S2 自动尝试 + 资料页单篇/批量按钮）。
+- **关键主张与审查问题提取 + 可选语义支持预核验**：新增从稿件逐字提取候选主张（自动关联引用与执行记录）和从冷读审计/致命反驳/审稿报告/自动评估导入待修 Issue 的接口与按钮；新增独立的 `semantic_prechecks` 跨语言/同义语义预核验（摘要依据自动封顶为 `limited_by_scope`，严格与 `user_attested` 人工导出门禁隔离，纳入备份恢复）。
+- **基于依赖图（DAG）的精确变更影响传播**：构建来源—产物—主张有向依赖图（`/api/projects/{id}/dag`），更新单个来源或保存新版本稿件时仅对受影响的下游产物闭包标记 `stale=1`，不相关产物保持有效；恢复备份时在评估阶段通过 `restore-provenance.json` 映射旧引用 ID 而不篡改原内容哈希。
+- **未知外部调用（`reconciliation`）图形化核对**：新增 `/api/operations/reconciliation` 与 `/api/operations/{id}/reconcile` 及设置页「待核对调用核销」面板，支持登记未扣费（`$0`）或实际扣费金额/token，结算预算预留并安全解锁运行以供恢复继续。

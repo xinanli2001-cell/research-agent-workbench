@@ -144,3 +144,92 @@ def test_restored_operations_are_imported_and_not_counted_twice(tmp_path):
     copied = wf.db.one("SELECT imported FROM external_operations WHERE project_id=?", (restored["id"],))
     assert copied["imported"] == 1
     assert usage_report(wf.db)["summary"]["total_calls"] == 1
+
+
+def test_precise_dag_staleness_preserves_unrelated_artifacts(tmp_path):
+    app = create_app(tmp_path)
+    wf = app.state.workflow
+    with TestClient(app) as client:
+        token = client.get("/api/bootstrap").json()["csrf_token"]
+        client.headers.update({"X-CSRF-Token": token})
+        p = client.post("/api/projects", json={"title": "DAG", "goal": "g", "mode": "live"}).json()
+        pid = p["id"]
+        src_a = wf.add_text_source(pid, "Source A", "v1 content", "text", "full")
+        src_b = wf.add_text_source(pid, "Source B", "independent content", "text", "full")
+        art_a1 = wf._create_artifact(pid, "S2", "stage_output", "A synthesis", "from A", dependencies=[src_a["id"]])
+        art_a2 = wf._create_artifact(pid, "S6", "manuscript", "Draft A", "cites A1", dependencies=[art_a1["id"]])
+        art_b1 = wf._create_artifact(pid, "S5", "stage_output", "B note", "only B", dependencies=[src_b["id"]])
+
+        # Preview impact before changing Source A
+        dag = client.get(f"/api/projects/{pid}/dag?preview_change={src_a['id']}").json()
+        assert set(dag["impacted_artifact_ids"]) == {art_a1["id"], art_a2["id"]}
+        assert art_b1["id"] in dag["unaffected_artifact_ids"]
+
+        # Updating Source A (version 2) marks A1 and A2 stale, while B1 stays fresh
+        src_a_v2 = wf.add_text_source(pid, "Source A", "v2 updated content", "text", "full")
+        assert src_a_v2["version"] == 2
+        snap = client.get(f"/api/projects/{pid}").json()
+        by_id = {a["id"]: a for a in snap["artifacts"]}
+        assert by_id[art_a1["id"]]["stale"] is True
+        assert by_id[art_a2["id"]]["stale"] is True
+        assert by_id[art_b1["id"]]["stale"] is False, "unrelated artifact must NOT be marked stale"
+
+        # Creating manuscript v2 marks old S7 review depending on v1 stale while keeping v1 intact
+        rev_v1 = wf._create_artifact(pid, "S7", "review_report", "Review of v1", "report", dependencies=[art_a2["id"]])
+        ms_v2 = wf.create_manuscript(pid, "revised content", "Draft A v2", art_a2["id"])
+        snap2 = client.get(f"/api/projects/{pid}").json()
+        by_id2 = {a["id"]: a for a in snap2["artifacts"]}
+        assert by_id2[rev_v1["id"]]["stale"] is True
+        assert by_id2[ms_v2["id"]]["stale"] is False
+
+
+def test_reconcile_unknown_operation_settles_budget_unlocks_and_resumes_run(tmp_path, monkeypatch):
+    calls = []
+
+    def model(settings, input_items, *, instructions="", tools=None, request_id=None):
+        calls.append(request_id)
+        # First call returns missing usage -> triggers reconciliation; second call (after reconcile + resume) succeeds
+        if len(calls) == 1:
+            return {"id": request_id, "status": "completed", "text": "lost", "output": [], "tool_calls": [], "usage": None, "raw": {}}
+        return {"id": request_id, "status": "completed", "text": "recovered-stage-output", "output": [], "tool_calls": [],
+                "usage": {"input_tokens": 10, "output_tokens": 10}, "raw": {}}
+
+    app = _client(tmp_path, monkeypatch, model)
+    with TestClient(app) as client:
+        token = client.get("/api/bootstrap").json()["csrf_token"]
+        client.headers.update({"X-CSRF-Token": token})
+        assert client.patch("/api/settings", json={
+            "api_key": "k", "model": "m", "paid_calls_enabled": True, "budget_mode": "enforced",
+            "budget_limit_usd": 1.0, "input_price_per_million": 1.0, "output_price_per_million": 1.0,
+        }).status_code == 200
+        project = client.post("/api/projects", json={"title": "Rec", "goal": "g", "mode": "live", "budget_usd": 1.0}).json()
+        pid = project["id"]
+        run = client.post(f"/api/projects/{pid}/runs", json={"command_id": "rec-run", "plan_version": 1, "max_steps": 1}).json()
+        snap = _wait(client, pid, {"reconciliation"})
+        assert snap["runs"][0]["status"] == "reconciliation"
+
+        pending = client.get(f"/api/operations/reconciliation?project_id={pid}").json()["operations"]
+        assert len(pending) == 1
+        op_id = pending[0]["id"]
+        usage_before = client.get(f"/api/usage?project_id={pid}").json()
+        assert usage_before["summary"]["uncertain_calls"] == 1
+        assert usage_before["budget"]["remaining_usd"] is None
+
+        # Reconcile as billed ($0.0025, 50 in / 20 out) with mandatory user note
+        rec = client.post(f"/api/operations/{op_id}/reconcile", json={
+            "resolution": "billed", "cost_usd": 0.0025, "input_tokens": 50, "output_tokens": 20,
+            "note": "Checked provider billing dashboard: billed $0.0025",
+        })
+        assert rec.status_code == 200 and rec.json()["run_unlocked"] is True
+
+        usage_after = client.get(f"/api/usage?project_id={pid}").json()
+        assert usage_after["summary"]["uncertain_calls"] == 0
+        assert usage_after["summary"]["estimated_cost_usd"] == 0.0025
+        assert usage_after["budget"]["remaining_usd"] == round(1.0 - 0.0025, 8)
+
+        # Resume the unlocked run; it must issue a fresh request_id and complete S1 cleanly
+        resumed = client.post(f"/api/runs/{run['id']}/command", json={"action": "resume", "command_id": "resume-after-rec"})
+        assert resumed.status_code == 200
+        final = _wait(client, pid, {"paused", "completed"})
+        assert any(a["content"] == "recovered-stage-output" for a in final["artifacts"])
+        assert len(calls) == 2 and calls[0] != calls[1]

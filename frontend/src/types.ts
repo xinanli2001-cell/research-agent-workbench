@@ -52,6 +52,9 @@ export interface EvaluationReport {
     reviewer_independence?: { mode: string; note?: string; executor_model?: string; reviewer_model?: string } | null
     experiment_audit?: { overall: string; evaluation_type?: string; dimensions: Record<string, { description: string; status: string; findings: string[] }> } | null
     claim_verdicts?: Record<string, { final: string; confidence: string; precheck: string; what_results_support?: string; missing_evidence?: string; enforcement: string[] }>
+    novelty_check?: { status: string; marginal_contribution?: string | null; closest_works: Array<{ source_id: string; relation: string; summary: string }>; overclaim_risks: string[]; design_recommendations: string[]; enforcement: string[] } | null
+    manuscript_audit?: { overall: string; dimensions: Record<string, { description: string; status: string; findings: string[] }>; blocking_issues: string[] } | null
+    kill_argument?: { severity: string; claim_downgrade_required: boolean; kill_arguments: Array<{ title: string; attack: string; existing_defense?: string | null; survives_defense: boolean; remedy: string }>; required_revisions: string[]; enforcement: string[] } | null
   }
   process?: Record<string, number | null>
   boundary?: string
@@ -211,6 +214,9 @@ export interface UsageRecentRow {
   id: string
   project_id?: string
   project_title?: string
+  run_id?: string | null
+  error?: string | null
+  reconcilable?: boolean
   provider_id?: string
   model?: string
   api_protocol?: string
@@ -219,6 +225,16 @@ export interface UsageRecentRow {
   output_tokens: number | null
   estimated_cost_usd: number | null
   created_at: string
+}
+
+export interface ProjectDAG {
+  project_id: string
+  nodes: Array<{ id: string; node_type: 'source' | 'artifact'; stage?: string; kind: string; title: string; version: number; stale: boolean; read_scope?: string }>
+  edges: Array<{ from: string; to: string; relation: string }>
+  stale_artifact_count: number
+  preview_change?: string | null
+  impacted_artifact_ids: string[]
+  unaffected_artifact_ids: string[]
 }
 
 export interface UsageBudget {
